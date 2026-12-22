@@ -1,0 +1,5 @@
+Vendored for the local Freefall voice patch (offline use by Freefall's bundled Python):
+- uiautomation (version in uiautomation/version.py) - Apache License 2.0, by yinkaisheng
+  https://github.com/yinkaisheng/Python-UIAutomation-for-Windows
+- comtypes 1.5.0 - MIT License
+  includes generated comtypes/gen modules (UIAutomationClient) from the user's Python 3.13 install

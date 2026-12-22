@@ -1,0 +1,14 @@
+{
+  "mcp": {
+    "servers": {
+      "freefall": {
+        "type": "stdio",
+        "command": "C:\\Users\\<用户名>\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
+        "args": [
+          "C:\\Users\\<用户名>\\.zcode\\tools\\freefall-mcp\\run_freefall_mcp.py"
+        ],
+        "timeoutMs": 180000
+      }
+    }
+  }
+}

@@ -1,0 +1,5 @@
+# Freefall 用户配置（规划模型 + 决策器）
+# 规划模型：DeepSeek 官方接口的视觉 Flash；决策/安全检查用本地离线规则
+provider = "deepseek:deepseek-flash"
+decider = "local"
+max_tokens = 32000

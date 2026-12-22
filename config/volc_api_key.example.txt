@@ -1,0 +1,1 @@
+# 把火山引擎豆包语音的 API Key 填到 %USERPROFILE%\.zcode\tools\freefall-voice\volc_api_key.txt（单行，无空格）。本文件只是示例，不含真实密钥。

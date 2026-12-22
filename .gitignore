@@ -1,0 +1,26 @@
+# local secrets / user data
+voice_memory.md
+voice_terms.txt
+voice_model.json
+task_model.json
+volc_api_key.txt
+*api_key.txt
+*.env
+.env*
+!config/volc_api_key.example.txt
+
+# build / runtime
+__pycache__/
+*.pyc
+*.pyo
+*.zip
+installers/*.msi
+*.log
+*.sqlite
+*.sqlite-*
+
+# OS / editor
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
