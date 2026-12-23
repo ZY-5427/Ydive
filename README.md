@@ -1,5 +1,13 @@
 # Ydive
 
+> 免费、本地可控、能挡住旁人插话的 Windows 中文语音桌面助手 —— 双击右 Ctrl 即说即做。
+
+![Ydive v19 演示：免提唤醒、一次双击精准打开、光标可见轨迹、声纹锁拦截旁人、「退下吧」语音退出](assets/demo.gif)
+
+[![Release v19](https://img.shields.io/badge/release-v19-0A84FF?style=flat-square)](https://github.com/ZY-5427/Ydive/releases/latest)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-00A4EF?style=flat-square&logo=windows)](#)
+[![License](https://img.shields.io/badge/license-MIT-30D158?style=flat-square)](LICENSE)
+
 把 [Freefall](https://github.com/walidboulanouar/freefall)（v0.3.0 Windows 预览版）变成中文语音桌面助手的 Windows 配置与补丁包（版本：**v19**）：
 
 > 双击右 Ctrl 免提说话 → 火山引擎「豆包流式语音识别 2.0」实时上屏 → DeepSeek 视觉规划 + UIA 元素定位 + Freefall 整屏执行 → 屏幕底部胶囊 HUD 与屏缘状态光晕。
