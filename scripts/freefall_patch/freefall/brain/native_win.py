@@ -323,3 +323,44 @@ def shell_open(target: str, dry_run: bool = False) -> str:
         "app": "app",
     }.get(kind, kind)
     return f'opened {label}: "{res}"'
+
+
+WM_CLOSE = 0x0010
+
+
+def close_window(name: str = "", dry_run: bool = False) -> str:
+    """Fastest, resolution-independent close: post WM_CLOSE directly to the target
+    top-level window. This is the exact message Windows generates when the user
+    clicks the top-right X button — no cursor movement, no pixel guessing, works
+    identically at any DPI / resolution / multi-monitor layout and takes ~1 ms."""
+    if sys.platform != "win32":
+        raise RuntimeError("close is only implemented on Windows")
+    q = (name or "").strip().lower()
+    if q in ("", "current", "当前窗口", "当前", "这个窗口"):
+        hwnd = int(_user32.GetForegroundWindow() or 0)
+        cls = _class_name(hwnd)
+        title = _title(hwnd)
+        exe = _exe_stem(_pid_of(hwnd)).lower()
+        if not hwnd or cls in _SKIP_CLASSES:
+            raise ValueError("前台没有可关闭的目标窗口")
+        found = {"hwnd": hwnd, "title": title, "exe": exe}
+    else:
+        found = _find_window(q)
+        if found is None:
+            raise ValueError(f'no visible window matching "{name}" to close')
+    hwnd = found["hwnd"]
+    label = f'"{found["title"]}"'
+    if dry_run:
+        return f"dry run: would close window {label}"
+    if not _user32.IsWindow(hwnd):
+        return f"Window {label} is already closed."
+    _user32.PostMessageW(wintypes.HWND(hwnd), WM_CLOSE, 0, 0)
+    # Short, adaptive verification: poll up to 0.5s for window to disappear
+    for _ in range(5):
+        time.sleep(0.08)
+        if not _user32.IsWindow(hwnd) or not _user32.IsWindowVisible(hwnd):
+            return f"Closed window {label} (same as clicking top-right X). Verified closed."
+    # One retry in case app was slow to process the first WM_CLOSE
+    _user32.PostMessageW(wintypes.HWND(hwnd), WM_CLOSE, 0, 0)
+    time.sleep(0.15)
+    return f"Sent close command to window {label}."

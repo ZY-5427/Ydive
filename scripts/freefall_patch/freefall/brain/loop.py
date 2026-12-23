@@ -117,7 +117,7 @@ def moves_focus(cmd: Command) -> bool:
     """A line after which keyboard focus may be somewhere else: the client's
     last focus report no longer counts until a newer one arrives."""
     v, a = cmd.verb, cmd.args
-    if v in ("el_focus", "el_type", "el_press", "el_double", "click", "double", "drag", "open", "type"):
+    if v in ("el_focus", "el_type", "el_press", "el_double", "click", "double", "drag", "open", "close", "type"):
         return True
     if v in ("hold", "release"):
         # Any key but a lone modifier: arrows, Escape, letters with a held
@@ -151,7 +151,7 @@ def keeps_app(
         return "x" not in a or isinstance(hit, dict)
     if v in ("wait", "say", "note", "point", "inspect", "type"):
         return True
-    if v in ("click", "double", "el_focus", "el_type", "el_press", "el_double"):
+    if v in ("click", "double", "el_focus", "el_type", "el_press", "el_double", "close"):
         el = a.get("element") if v.startswith("el_") else hit
         return clicks_keep_app and isinstance(el, dict) and el.get("role") in TEXT_ROLES
     if v == "press":
@@ -528,19 +528,21 @@ class Brain:
         self._last_ineff_sig: str | None = None
         self._last_ineff_changes: int | None = None
         self._last_ineff_msg: str | None = None
+        self._recent_click_pts: list[tuple[float, float, float]] = []  # (mono_t, shot_x, shot_y) of posted clicks
+        self._turn_click_boxes: list[tuple[int, int]] = []  # coarse buckets clicked in current turn
 
     def _click_sig(self, cmd: Command) -> str | None:
         """Stable identity for a click / element press across turns (v18 B9)."""
         a = cmd.args
-        if cmd.verb == "el_press":
+        if cmd.verb in ("el_press", "el_double"):
             el = a.get("element") or {}
             if not isinstance(el, dict):
                 return None
             cx = int(float(el.get("x", 0)) + float(el.get("w", 0)) / 2)
             cy = int(float(el.get("y", 0)) + float(el.get("h", 0)) / 2)
-            return f"el:{el.get('role')}:{el.get('title') or el.get('name')}:{cx // 6}:{cy // 6}"
+            return f"el:{el.get('role')}:{el.get('title') or el.get('name')}:{cx // 20}:{cy // 20}"
         if "x" in a and "y" in a:
-            return f"{cmd.verb}:{round(float(a['x']) / 6)}:{round(float(a['y']) / 6)}"
+            return f"pt:{round(float(a['x']) / 24)}:{round(float(a['y']) / 24)}"
         return None
 
     # ------------------------------------------------------------------ utils
@@ -617,9 +619,12 @@ class Brain:
             cx, cy = int(cursor_px[0]), int(cursor_px[1])
             im = Image.open(io.BytesIO(frame.jpeg)).convert("RGB")
             draw = ImageDraw.Draw(im)
-            r = 15
-            draw.ellipse((cx - r - 2, cy - r - 2, cx + r + 2, cy + r + 2), outline=(0, 0, 0), width=4)
+            r = 13
+            # Draw crosshair centered EXACTLY on cursor hotspot (tip of arrow)
+            draw.ellipse((cx - r - 2, cy - r - 2, cx + r + 2, cy + r + 2), outline=(0, 0, 0), width=3)
             draw.ellipse((cx - r, cy - r, cx + r, cy + r), outline=(0, 230, 255), width=3)
+            # Solid center dot marks the exact pixel the cursor tip points at
+            draw.ellipse((cx - 3, cy - 3, cx + 3, cy + 3), fill=(0, 230, 255), outline=(0, 0, 0))
             draw.line((cx - r - 8, cy, cx - r // 2, cy), fill=(0, 230, 255), width=3)
             draw.line((cx + r // 2, cy, cx + r + 8, cy), fill=(0, 230, 255), width=3)
             draw.line((cx, cy - r - 8, cx, cy - r // 2), fill=(0, 230, 255), width=3)
@@ -1440,6 +1445,25 @@ class Brain:
         # screen has not changed since the last try is almost always a miss:
         # refuse it locally with actionable feedback instead of burning a turn.
         click_sig = self._click_sig(cmd) if cmd.verb in ("click", "double", "el_press", "el_double") else None
+        # Hard anti-spam (independent of ring.changes / animations):
+        # (a) max ONE click per coarse 32-px cell within a single turn;
+        # (b) max 2 clicks within the same 48x48 screen area over a 10-second window.
+        if cmd.verb in ("click", "double", "el_press", "el_double"):
+            now_m = time.monotonic()
+            cell = self._click_sig(cmd)
+            if cell and cell in self._turn_click_boxes:
+                await self._reject_repeat_click(cmd, timing, assessment, "same spot already clicked in THIS turn; do not click it twice in one batch")
+                return
+            if cell:
+                self._turn_click_boxes.append(cell)
+            # Resolve approximate shot coords for cross-turn window
+            px_c, py_c = self._approx_click_xy(cmd, frame)
+            self._recent_click_pts = [p for p in self._recent_click_pts if now_m - p[0] <= 10.0]
+            near_hits = sum(1 for (_t, px, py) in self._recent_click_pts
+                            if px is not None and abs(px - px_c) <= 0.028 * frame.width and abs(py - py_c) <= 0.05 * frame.height)
+            if near_hits >= 2 and cmd.verb != "double" and not (getattr(self, "_turn_has_dbl", None) is cmd):
+                await self._reject_repeat_click(cmd, timing, assessment, f"this spot ({px_c:.0f},{py_c:.0f}) has ALREADY been clicked {near_hits} times in the last 10s. Stop clicking here: pick a different #N control, use close '窗口名' for closing windows, or use keyboard.")
+                return
         if click_sig:
             sig = click_sig
             changes_now = getattr(self.ring, "changes", None)
@@ -1471,6 +1495,20 @@ class Brain:
         if cmd.verb == "inspect":
             self._inspected = True
         cmd = self._snap(cmd)
+        # Cursor-tip precision: if model aims near the crosshair ring, snap to exact hotspot.
+        try:
+            if cmd.verb in ("click", "double", "move") and self.cursor is not None and frame is not None:
+                _gx, _gy = self.cursor()
+                _cpx = Mapping.for_frame(frame).to_shot(_gx, _gy)
+                if _cpx is not None and "x" in cmd.args and "y" in cmd.args:
+                    cx_m, cy_m = float(cmd.args["x"]), float(cmd.args["y"])
+                    _snap_r = max(12.0, 0.018 * frame.width)
+                    if abs(cx_m - _cpx[0]) <= _snap_r and abs(cy_m - _cpx[1]) <= _snap_r:
+                        args = dict(cmd.args)
+                        args["x"], args["y"] = int(_cpx[0]), int(_cpx[1])
+                        cmd = replace(cmd, args=args)
+        except Exception:
+            pass
         if cmd.verb == "clipboard":
             # Local patch: put a local csv/tsv/txt file's table text on the OS
             # clipboard (no input posted, no gate/executor involved).
@@ -1491,6 +1529,16 @@ class Brain:
             if assessment is not None:
                 assessment.cancel()
             self._materials(cmd, timing)
+            return
+        if cmd.verb == "close" and sys.platform == "win32":
+            # Local patch: close a window with WM_CLOSE (same as top-right X, no shortcut block)
+            if assessment is not None:
+                assessment.cancel()
+            from .native_win import close_window
+
+            self._fast_action(
+                cmd, timing, lambda: close_window(cmd.args["text"], dry_run=bool(self.cfg.dry_run))
+            )
             return
         if cmd.verb == "open" and sys.platform == "win32":
             # Local patch: Windows CLI can open folders/files/URLs/apps itself.
@@ -1660,6 +1708,9 @@ class Brain:
                 self._last_mutating_cmd, self._changes_at_mutation = cmd, changes0
                 self._seq_at_mutation = seq0
                 self._last_posted_client_t = res.posted_client_t
+                if cmd.verb in ("click", "double", "el_press", "el_double"):
+                    _px, _py = self._approx_click_xy(cmd, frame)
+                    self._recent_click_pts.append((time.monotonic(), _px, _py))
                 # v18 fixed (B9): only arm the same-click guard after the input
                 # actually posted successfully; failed/stale clicks leave no
                 # baseline that could block a later valid attempt.
@@ -1792,6 +1843,38 @@ class Brain:
             prefix = "would post" if self.cfg.dry_run else "posted"
             self.print(f"  {prefix}: {evs}")
         self.print(f"  gate: {gate} | {timing.format()}")
+
+    def _approx_click_xy(self, cmd: Command, frame: Frame) -> tuple[float | None, float | None]:
+        try:
+            if cmd.verb in ("el_press", "el_double"):
+                el = cmd.args.get("element") or {}
+                cx = float(el.get("x", 0)) + float(el.get("w", 0)) / 2
+                cy = float(el.get("y", 0)) + float(el.get("h", 0)) / 2
+                # el coordinates are stored on grid (norm1000) or shot px; normalize
+                if self.space == NORM1000:
+                    return cx * max(1, frame.width) / 1000.0, cy * max(1, frame.height) / 1000.0
+                return cx, cy
+            a = cmd.args
+            x, y = float(a.get("x", 0)), float(a.get("y", 0))
+            if self.space == NORM1000:
+                return x * max(1, frame.width) / 1000.0, y * max(1, frame.height) / 1000.0
+            return x, y
+        except Exception:
+            return None, None
+
+    async def _reject_repeat_click(self, cmd: Command, timing: ActionTiming, assessment, reason: str) -> None:
+        self._not_run(cmd)
+        if assessment is not None:
+            assessment.cancel()
+        await self.gate.finalize(cmd, Verdict("deny", "repeat-click guard"))
+        timing.dispatched_t = self.clock.now()
+        timing.extra["verdict"] = "deny"
+        timing.extra["anti_spam"] = True
+        self.feedback.append(reason)
+        self.confirmed.append(f"{cmd.as_written} (skipped: repeat-click guard)")
+        self.print(f"  SKIPPED {cmd.raw}: {reason[:100]}")
+        self._log("anti_spam_skip", line=cmd.raw)
+        self._finish_timing(timing)
 
     def _finish_timing(self, timing: ActionTiming) -> None:
         self.timings.append(timing)
@@ -2005,7 +2088,7 @@ class Brain:
         """v18 fixed: shared settle/watcher timeout by action type."""
         wait_s = self.cfg.app_response_timeout_s
         if cmd is not None:
-            if cmd.verb in ("open", "window", "web"):
+            if cmd.verb in ("open", "window", "close", "web"):
                 wait_s = max(wait_s, 1.2)
             elif cmd.verb in ("press", "el_press", "el_double"):
                 wait_s = max(wait_s, 0.9)
@@ -2211,6 +2294,7 @@ class Brain:
         stream = self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens)
         line_start: float | None = None
         stopped = False
+        self._turn_click_boxes = []
         text_parts: list[str] = []
 
         done_queued = False

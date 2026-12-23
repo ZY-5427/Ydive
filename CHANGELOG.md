@@ -2,6 +2,19 @@
 
 ## v19 (2026-12-23)
 
+- **Resolution-independent instant window close ()**:
+  - Sends  directly to the target top-level window — the exact message
+    Windows generates for the top-right X button — in milliseconds, with no cursor
+    travel, no pixel guessing, no taskbar right-click detours, and no shortcut
+     rejections. Adaptive polling verifies the window closed.
+  - User memory and prompt rules updated to prefer  for closing windows.
+- **Crosshair = cursor tip hotspot**: planner crosshair ring now draws a solid
+  center dot at the exact cursor hotspot, and clicks near the crosshair snap to
+  its exact pixel (snap radius proportional to frame width).
+- **Hard anti-spam guard**: ignores ring.changes (immune to videos/animations);
+  max 1 click per coarse cell per turn and max 2 clicks per screen area over a
+  10 s window, with scale-relative tolerances for multi-monitor/resolution changes.
+
 - **Hands-free continuous listening (V17)**:
   - Double-tap Right Ctrl wakes continuous listening (no hold-to-talk needed);
     single tap pauses/resumes, double-tap again cancels & closes the capsule.
