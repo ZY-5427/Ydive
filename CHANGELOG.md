@@ -2,12 +2,12 @@
 
 ## v19 (2026-12-23)
 
-- **Resolution-independent instant window close ()**:
-  - Sends  directly to the target top-level window — the exact message
+- **Resolution-independent instant window close (`close "窗口名"`)**:
+  - Sends `WM_CLOSE` directly to the target top-level window — the exact message
     Windows generates for the top-right X button — in milliseconds, with no cursor
     travel, no pixel guessing, no taskbar right-click detours, and no shortcut
-     rejections. Adaptive polling verifies the window closed.
-  - User memory and prompt rules updated to prefer  for closing windows.
+    `press denied` rejections. Adaptive polling verifies the window closed.
+  - User memory and prompt rules updated to prefer `close` for closing windows.
 - **Crosshair = cursor tip hotspot**: planner crosshair ring now draws a solid
   center dot at the exact cursor hotspot, and clicks near the crosshair snap to
   its exact pixel (snap radius proportional to frame width).
