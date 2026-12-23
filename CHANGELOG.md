@@ -2,6 +2,11 @@
 
 ## v19 (2026-12-23)
 
+- **Dual dialog modes (Settings -> first card "对话模式")**:
+  - Mode 1 (default): **double-tap Right Ctrl wake continuous listening** — single tap pauses/resumes, double-tap closes (or say "退下吧").
+  - Mode 2: **classic hold-to-talk** — press and hold Right Ctrl to talk, release to transcribe & run (never listens when not pressed); holding Ctrl during a running task pauses the task immediately for voice interruption/steering; a quick tap (<0.35 s) pauses/resumes and a double-tap closes. Accidental tiny recordings from taps/double-taps are silently discarded without a "too short" beep.
+  - Choice persists to `~/.freefall/dialog_mode.json` across restarts (git-ignored). Settings panel background opacity raised to 0.95 and cards unified.
+
 - **Resolution-independent instant window close (`close "窗口名"`)**:
   - Sends `WM_CLOSE` directly to the target top-level window — the exact message
     Windows generates for the top-right X button — in milliseconds, with no cursor

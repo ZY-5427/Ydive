@@ -311,6 +311,29 @@ def speak(text: str) -> None:
 
 # --------------------------------------------------------------------------- 资料夹 + HUD 记忆（v16）
 
+DIALOG_MODE_FILE = pathlib.Path.home() / ".freefall" / "dialog_mode.json"
+
+
+def load_dialog_mode() -> str:
+    """'handsfree' (double-tap wake continuous) or 'ptt' (classic hold-to-talk)."""
+    try:
+        d = json.loads(DIALOG_MODE_FILE.read_text(encoding="utf-8"))
+        m = str(d.get("mode", "handsfree"))
+        return m if m in ("handsfree", "ptt") else "handsfree"
+    except Exception:
+        return "handsfree"
+
+
+def save_dialog_mode(mode: str) -> str:
+    mode = "ptt" if mode == "ptt" else "handsfree"
+    try:
+        DIALOG_MODE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        DIALOG_MODE_FILE.write_text(json.dumps({"mode": mode}), encoding="utf-8")
+    except Exception:
+        pass
+    return mode
+
+
 def load_hud_minimized() -> bool:
     try:
         d = json.loads(HUD_STATE_FILE.read_text(encoding="utf-8-sig"))
@@ -416,8 +439,9 @@ class Capsule:
 
     W, H = 440, 180
     EXPANDED_H = 560
-    SETTINGS_H = 358
+    SETTINGS_H = 396
     SPK_PANEL_H = 340
+    DLG_PANEL_H = 392
     VOICE_PANEL_H = 500
     MEMORY_PANEL_H = 560
     MODEL_MENU_H = 230
@@ -429,7 +453,7 @@ class Capsule:
     MINI_RESTORE_BOX = (48, 4, 104, 40)
     BTN_H = 30
     ALPHA = 0.62
-    ALPHA_SETTINGS = 0.78
+    ALPHA_SETTINGS = 0.95
     CHEV_BOX = (394, 6, 432, 46)
     PILL = "#1C1C1E"
     EDGE = "#3A3A3C"
@@ -469,6 +493,7 @@ class Capsule:
         self.save_task_model = None    # (dict) -> dict
         self.spk_state = None          # () -> dict
         self._mode = [0]
+        self.dialog_mode = [load_dialog_mode()]
         self._mini = [load_hud_minimized()]  # v16: mini pill state, persisted in hud_state.json
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -541,6 +566,8 @@ class Capsule:
                 return self.MATERIALS_PANEL_H
             if m == 5:
                 return self.SPK_PANEL_H
+            if m == 13:
+                return self.DLG_PANEL_H
             if m == 6:
                 return self.MODEL_MENU_H
             if m in (7, 8):
@@ -591,12 +618,17 @@ class Capsule:
             y0, y1 = hh_now - 38, hh_now - 8
             return (20, y0, 104, y1), (260, y0, 348, y1), (358, y0, 422, y1)  # gear, toggle, cancel
 
-        OPT1_BOX = (18, 56, 422, 104)
-        OPT2_BOX = (18, 110, 422, 158)
-        OPT3_BOX = (18, 164, 422, 212)
-        OPT4_BOX = (18, 204, 422, 248)
-        OPT5_BOX = (18, 254, 422, 298)
-        SET_CLOSE_BOX = (330, 318, 422, 350)
+        OPT0_BOX = (18, 52, 422, 94)
+        OPT1_BOX = (18, 99, 422, 141)
+        OPT2_BOX = (18, 146, 422, 188)
+        OPT3_BOX = (18, 193, 422, 235)
+        OPT4_BOX = (18, 240, 422, 282)
+        OPT5_BOX = (18, 287, 422, 329)
+        SET_CLOSE_BOX = (330, 350, 422, 384)
+        DLG_OPT1_BOX = (18, 56, 422, 186)
+        DLG_OPT2_BOX = (18, 194, 422, 326)
+        DLG_BACK_BOX = (20, 344, 140, 376)
+        DLG_CLOSE_BOX = (290, 344, 422, 376)
         SPK_TOGGLE_BOX = (18, 58, 422, 108)
         SPK_LEVEL_BOX = (18, 116, 422, 166)
         SPK_ENROLL_BOX = (18, 176, 422, 228)
@@ -790,6 +822,15 @@ class Capsule:
             root.after(80, lambda: (root.focus_force(), ed.focus_set()))
 
         spk_state_fn = lambda: self.spk_state() if callable(self.spk_state) else {}
+
+        def open_dialog_page() -> None:
+            self._mode[0] = 13
+            self._toast = ""
+            apply_geom(hh_for_mode(13))
+            draw()
+            root.deiconify()
+            root.lift()
+            set_active(True)
 
         def open_speaker_page() -> None:
             self._mode[0] = 5
@@ -1033,7 +1074,9 @@ class Capsule:
             px, py = event.x, event.y
             m = self._mode[0]
             if m == 1:
-                if _hit(OPT1_BOX, px, py):
+                if _hit(OPT0_BOX, px, py):
+                    open_dialog_page()
+                elif _hit(OPT1_BOX, px, py):
                     open_page(2)
                 elif _hit(OPT2_BOX, px, py):
                     open_page(3)
@@ -1045,6 +1088,24 @@ class Capsule:
                     open_speaker_page()
                 elif _hit(SET_CLOSE_BOX, px, py):
                     close_settings()
+                return
+            if m == 13:
+                chosen = None
+                if _hit(DLG_OPT1_BOX, px, py):
+                    chosen = "handsfree"
+                elif _hit(DLG_OPT2_BOX, px, py):
+                    chosen = "ptt"
+                if chosen is not None:
+                    self.dialog_mode[0] = save_dialog_mode(chosen)
+                    self._toast = "已切换：" + ("按住说话" if chosen == "ptt" else "连续对话")
+                    draw()
+                    return
+                if _hit(DLG_BACK_BOX, px, py):
+                    back_to_main()
+                elif _hit(DLG_CLOSE_BOX, px, py):
+                    close_settings()
+                    if self.on_action is not None:
+                        self.on_action("cancel")
                 return
             if m == 5:
                 if _hit(SPK_TOGGLE_BOX, px, py):
@@ -1206,12 +1267,15 @@ class Capsule:
             px, py = event.x, event.y
             m = self._mode[0]
             if m == 1:
-                over = (_hit(OPT1_BOX, px, py) or _hit(OPT2_BOX, px, py)
+                over = (_hit(OPT0_BOX, px, py) or _hit(OPT1_BOX, px, py) or _hit(OPT2_BOX, px, py)
                         or _hit(OPT3_BOX, px, py) or _hit(OPT4_BOX, px, py) or _hit(OPT5_BOX, px, py)
                         or _hit(SET_CLOSE_BOX, px, py))
             elif m == 4:
                 add_b, open_b, back_b = mat_boxes(hh_for_mode(4))
                 over = _hit(add_b, px, py) or _hit(open_b, px, py) or _hit(back_b, px, py)
+            elif m == 13:
+                over = (_hit(DLG_OPT1_BOX, px, py) or _hit(DLG_OPT2_BOX, px, py)
+                        or _hit(DLG_BACK_BOX, px, py) or _hit(DLG_CLOSE_BOX, px, py))
             elif m == 5:
                 over = (_hit(SPK_TOGGLE_BOX, px, py) or _hit(SPK_LEVEL_BOX, px, py)
                         or _hit(SPK_ENROLL_BOX, px, py) or _hit(SPK_BACK_BOX, px, py)
@@ -1655,15 +1719,20 @@ class Capsule:
             if m == 1:
                 cv.create_text(20, 26, text="设置", anchor="w", fill=self.TEXT, font=f_title)
                 cv.create_line(18, 48, self.W - 18, 48, fill=self.SEP)
-                for box, title, sub in ((OPT1_BOX, "语音特化", "常用名字 / 词组，识别时优先考虑"),
+                dlg_now = self.dialog_mode[0]
+                dlg_sub = "当前：双击唤醒连续对话（单击暂停/继续）" if dlg_now == "handsfree" else "当前：按住 Ctrl 说话，松手即识别"
+                for box, title, sub in ((OPT0_BOX, "对话模式", dlg_sub),
+                                        (OPT1_BOX, "语音特化", "常用名字 / 词组，识别时优先考虑"),
                                         (OPT2_BOX, "操作记忆", "长期指令，保存追加到底层记忆"),
                                         (OPT3_BOX, "模型配置", "语音识别模型 + 操作规划模型"),
                                         (OPT4_BOX, "资料夹", "个人资料：平时不读，说「从资料夹…」才读"),
                                         (OPT5_BOX, "声纹锁", "只认你的声音：旁人说话不执行、不打断")):
-                    cv.create_polygon(_round_rect_box_pts(box, 14.0), smooth=False,
+                    cv.create_polygon(_round_rect_box_pts(box, 11.0), smooth=False,
                                       fill="#2C2C2E", outline=self.EDGE)
-                    cv.create_text(box[0] + 18, box[1] + 15, text=title, anchor="w", fill=self.TEXT, font=f_title)
-                    cv.create_text(box[0] + 18, box[1] + 33, text=sub, anchor="w", fill=self.DIM, font=f_body)
+                    cv.create_text(box[0] + 18, box[1] + 13, text=title, anchor="w",
+                                   fill=self.TEXT, font=f_title)
+                    cv.create_text(box[0] + 18, box[1] + 30, text=ellipsize(sub, f_body, 330), anchor="w",
+                                   fill=self.DIM, font=f_body)
                     cv.create_text(box[2] - 20, (box[1] + box[3]) / 2, text="›", anchor="center",
                                    fill=self.TRACK, font=f_title)
                 try:
@@ -1672,9 +1741,47 @@ class Capsule:
                 except Exception:
                     nt = nr = 0
                 nm = len(list_materials())
-                cv.create_text(20, 311, text=ellipsize(f"语音特化 {nt} · 记忆 {nr} · 资料夹 {nm}", f_body, 290),
+                cv.create_text(20, 342, text=ellipsize(f"语音特化 {nt} · 记忆 {nr} · 资料夹 {nm}", f_body, 290),
                                anchor="w", fill=self.TRACK, font=f_body)
                 button(SET_CLOSE_BOX, "关闭", self.TEXT)
+                return
+            if m == 13:
+                cur = self.dialog_mode[0]
+                cv.create_text(20, 26, text="对话模式设置", anchor="w", fill=self.TEXT, font=f_title)
+                cv.create_line(18, 46, self.W - 18, 46, fill=self.SEP)
+                for box, key, title, lines_txt in (
+                    (DLG_OPT1_BOX, "handsfree", "双击唤醒 · 连续对话", [
+                        "双击右 Ctrl 自动开始连续倾听，松手也能一直听。",
+                        "单击右 Ctrl：暂停 / 继续任务或倾听。",
+                        "双击右 Ctrl：取消并关闭悬浮窗（也可说「退下吧」）。",
+                        "适合多轮连续对话、边看边改。",
+                    ]),
+                    (DLG_OPT2_BOX, "ptt", "按住说话 · 旧版经典模式", [
+                        "按住右 Ctrl 说话，松开自动识别并执行；不按绝不听。",
+                        "任务运行中按住说话会【暂停当前任务】，说新指令插话。",
+                        "想再发指令需再次按住说话；轻点一下 Ctrl = 暂停/继续。",
+                        "双击右 Ctrl：立即取消并关闭悬浮窗。",
+                    ]),
+                ):
+                    sel = (cur == key)
+                    cv.create_polygon(_round_rect_box_pts(box, 14.0), smooth=False,
+                                      fill="#1B2C40" if sel else "#2C2C2E",
+                                      outline="#0A84FF" if sel else self.EDGE)
+                    rx, ry = box[0] + 22, box[1] + 22
+                    cv.create_oval(rx - 7, ry - 7, rx + 7, ry + 7, outline="#0A84FF" if sel else self.TRACK, width=2)
+                    if sel:
+                        cv.create_oval(rx - 4, ry - 4, rx + 4, ry + 4, fill="#0A84FF", outline="")
+                    cv.create_text(box[0] + 38, box[1] + 22, text=title, anchor="w", fill=self.TEXT, font=f_title)
+                    if sel:
+                        cv.create_text(box[2] - 18, box[1] + 22, text="当前使用", anchor="e", fill="#4DA3FF", font=f_body)
+                    for li, ltxt in enumerate(lines_txt):
+                        cv.create_text(box[0] + 22, box[1] + 48 + li * 20, text=ltxt, anchor="w",
+                                       fill="#C8D8EE" if sel else self.DIM, font=f_body)
+                if self._toast:
+                    cv.create_text(152, 360, text=ellipsize(self._toast, f_body, 126), anchor="w",
+                                   fill="#30D158", font=f_body)
+                button(DLG_BACK_BOX, "返回", self.TEXT)
+                button(DLG_CLOSE_BOX, "关闭悬浮窗", self.TEXT)
                 return
             if m == 5:
                 info = spk_state_fn()
@@ -3559,6 +3666,8 @@ class VoiceDaemon:
         self.spk_enroll_t0 = 0.0
         self.spk_enroll_status = ""
         self._spk_last_rej = (0.0, "")
+        self.dialog_mode = load_dialog_mode()  # "handsfree" | "ptt"
+        self._ptt_tap_candidate = False
 
     # ---- capsule snapshot helpers
     @staticmethod
@@ -3661,10 +3770,41 @@ class VoiceDaemon:
         head = (f"【最近任务记忆｜最近 {TASK_HISTORY_MAX} 条任务（按条数滚动，"
                 f"超过 {TASK_HISTORY_MAX} 条才淘汰最旧的）；与当前指令无关就忽略】")
         return chr(10).join([head] + lines)
+    def _sync_dialog_mode(self) -> None:
+        if self.capsule is not None:
+            m = self.capsule.dialog_mode[0]
+            if m in ("handsfree", "ptt") and m != self.dialog_mode:
+                self.dialog_mode = m
+                log(f"dialog mode changed -> {self.dialog_mode}")
+                if self.dialog_mode == "ptt" and self.handsfree:
+                    # Switching to PTT stops continuous hands-free listening cleanly
+                    self.pause_handsfree()
+
+    def _discard_tiny_recording(self) -> None:
+        """Hotkey tap/double-tap guard: drop tiny accidental recording quietly."""
+        self.held = False
+        self.short_tap_deadline = 0.0
+        self._ptt_tap_candidate = False
+        if self.rec is not None and not self.handsfree:
+            try:
+                self.rec.stop()
+            except Exception:
+                pass
+            self.rec = None
+            self.armed = False
+            self.abort_stream()
+            if not self._task_active() and self.snap.get("state") in ("listening", "transcribing"):
+                self.ui_hide()
+
     def on_key(self, action: str) -> None:
+        self._sync_dialog_mode()
         if action == "down" and self.capsule is not None and getattr(self.capsule, "settings_open", lambda: False)():
             return  # 正在设置面板里打字/点按钮，不触发语音
         if action == "down":
+            if self.dialog_mode != "ptt":
+                return  # key down only starts recording in hold-to-talk mode
+            self._closed_latched = False
+            self.short_tap_deadline = 0.0
             if self.rec is None:
                 if self.engine is None:
                     engine = Recorder()
@@ -3738,6 +3878,11 @@ class VoiceDaemon:
             if secs < MIN_SECONDS:
                 log(f"too short ({secs:.2f}s)")
                 self.abort_stream()
+                if self._ptt_tap_candidate:
+                    self._ptt_tap_candidate = False
+                    if not self._task_active():
+                        self.ui_hide()
+                    return
                 # Give a second quick tap a moment to arrive as a double-click
                 # before reporting "太短了"; doubletap cancels clears this.
                 self.short_tap_deadline = time.monotonic() + 0.42
@@ -4574,7 +4719,12 @@ class VoiceDaemon:
             self.spk_enroll_rec = None
             self.spk_enrolling = False
             self.spk_enroll_status = "已取消录入"
+        self._sync_dialog_mode()
         self.short_tap_deadline = 0.0
+        if self.dialog_mode == "ptt":
+            log("double-click ctrl (ptt mode): close & cancel")
+            self.cancel_task()
+            return
         active = (
             self.handsfree
             or self.handsfree_paused
@@ -4957,6 +5107,15 @@ class VoiceDaemon:
                     ev = None
                 if ev is not None:
                     kind = ev[0]
+                    if kind == "key":
+                        act_k = ev[1]
+                        if act_k == "abort":
+                            self._discard_tiny_recording()
+                        elif act_k == "down":
+                            self.on_key("down")
+                        elif act_k == "up":
+                            self.on_key("up")
+                        continue
                     if kind == "key_tap":
                         # v17: hold-to-talk removed; wait DOUBLE_GAP for a second tap
                         self.pending_tap = time.monotonic()
@@ -5142,45 +5301,76 @@ class VoiceDaemon:
 # --------------------------------------------------------------------------- global hooks
 
 def install_hook(events: "queue.Queue[tuple]"):
-    """Global keyboard hook (v17): right-Ctrl double-click wakes hands-free
-    listening (or cancels & closes when active), a single click pauses a
-    running task, plus 'user takeover' for any other real key press while a
-    whole-screen live task is acting. Hold-to-talk is gone: key down/up only
-    measure tap / double-click timing."""
+    """Right-Ctrl hook supporting two dialog modes:
+    - 'handsfree' (default): double-tap wakes/closes continuous listening; single tap pauses/resumes.
+    - 'ptt' (classic hold-to-talk):
+        * Press and hold >= TAP_MAX -> records & transcribes on release (interrupts current task on press).
+        * Quick tap (< TAP_MAX) or double-tap -> discard tiny recording; quick tap pauses/resumes, double-tap closes.
+    Settings panel open -> key events ignored for triggering voice.
+    """
     key_down = False
     down_t = 0.0
     last_tap_up = 0.0
     double_pending = False
+    ptt_recording = False
 
     def proc(nCode, wParam, lParam):
-        nonlocal key_down, down_t, last_tap_up, double_pending
+        nonlocal key_down, down_t, last_tap_up, double_pending, ptt_recording
         if nCode == 0:
             kb = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
             ours = int(kb.dwExtraInfo) == OUR_TAG
             injected = bool(kb.flags & LLKHF_INJECTED) and not ALLOW_INJECTED
             if kb.vkCode == HOTKEY_VK and not injected and not ours:
                 now = time.monotonic()
+                mode = load_dialog_mode()
                 if wParam in (WM_KEYDOWN, WM_SYSKEYDOWN):
                     if not key_down:
                         key_down = True
                         down_t = now
-                        if last_tap_up and now - last_tap_up <= DOUBLE_GAP:
-                            # second quick press -> double-click (wake or cancel+close)
-                            last_tap_up = 0.0
-                            double_pending = True
-                            events.put(("doubletap", now))
+                        if mode == "ptt":
+                            if last_tap_up and now - last_tap_up <= DOUBLE_GAP:
+                                # Second tap of a double-tap -> close voice HUD, no recording
+                                last_tap_up = 0.0
+                                double_pending = True
+                                ptt_recording = False
+                                events.put(("key", "abort"))
+                                events.put(("doubletap", now))
+                            else:
+                                double_pending = False
+                                ptt_recording = True
+                                events.put(("key", "down"))
                         else:
-                            double_pending = False
+                            if last_tap_up and now - last_tap_up <= DOUBLE_GAP:
+                                last_tap_up = 0.0
+                                double_pending = True
+                                events.put(("doubletap", now))
+                            else:
+                                double_pending = False
                 elif wParam in (WM_KEYUP, WM_SYSKEYUP):
                     if key_down:
                         key_down = False
+                        dur = now - down_t
                         if double_pending:
                             double_pending = False
-                        elif now - down_t <= TAP_MAX:
-                            last_tap_up = now
-                            events.put(("key_tap", now))
+                        elif mode == "ptt":
+                            if dur <= TAP_MAX:
+                                # Short tap: pause/resume (after dropping tiny recording)
+                                last_tap_up = now
+                                if ptt_recording:
+                                    events.put(("key", "abort"))
+                                    ptt_recording = False
+                                events.put(("key_tap", now))
+                            else:
+                                last_tap_up = 0.0
+                                if ptt_recording:
+                                    events.put(("key", "up"))
+                                    ptt_recording = False
                         else:
-                            last_tap_up = 0.0  # long press ignored: hold-to-talk removed
+                            if dur <= TAP_MAX:
+                                last_tap_up = now
+                                events.put(("key_tap", now))
+                            else:
+                                last_tap_up = 0.0
             elif wParam in (WM_KEYDOWN, WM_SYSKEYDOWN) and not injected and not ours:
                 events.put(("takeover", "keyboard", time.monotonic(), False))
         return user32.CallNextHookEx(None, nCode, wParam, lParam)

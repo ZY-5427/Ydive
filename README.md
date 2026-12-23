@@ -52,6 +52,11 @@
    - 火山 ASR Key → `%USERPROFILE%\.zcode\tools\freefall-voice\volc_api_key.txt`（单行）
 4. 启动：`pythonw "%USERPROFILE%\.zcode\tools\freefall-voice\freefall_voice.py"`（安装脚本已建开机自启快捷方式 `FreefallVoice.lnk`）。
 
+## 对话模式设置（设置第一栏）
+
+- **双击唤醒 · 连续对话**（默认）：双击右 Ctrl 开启连续倾听，单击暂停/继续，双击关闭或说「退下吧」。
+- **按住说话 · 旧版经典模式**：按住右 Ctrl 才收音、松手自动执行，不受旁人说话干扰；按住说话会立即暂停当前任务进行插话；轻点一下暂停/继续，双击关闭。选择自动记忆保存。
+
 ## 日常使用速查
 
 - **双击右 Ctrl**：开始免提连续听 / 正在听时再次双击则**取消并关闭**（设置面板开着也能强制关）。
