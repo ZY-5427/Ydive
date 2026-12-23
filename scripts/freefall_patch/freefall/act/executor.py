@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Callable
@@ -15,6 +16,10 @@ from .events import HeldState, OSEvent, plan_events, release_all
 from .mapping import Mapping
 
 INPUT_VERBS = {"move", "click", "double", "drag", "scroll", "type", "press", "hold", "release", "wait"}
+# Local patch (v14): a `type` line this long on Windows is pasted through the
+# clipboard (Ctrl+V) instead of one SendInput per character; the user's own
+# clipboard text is restored afterwards. Borrowed from dsh-orb's input_text.
+PASTE_MIN_CHARS = 20
 
 
 def type_refusal(n: int, limit: int) -> str | None:
@@ -57,9 +62,7 @@ class Executor:
     async def execute(self, cmd: Command, frame: Frame | None) -> ExecResult:
         res = ExecResult(cmd)
         if cmd.verb in ELEMENT_VERBS:
-            # Only a client that sent the element table can act on its ids.
-            res.error = "element commands need a client with an element table"
-            return res
+            return await self._execute_element(cmd, frame, res)
         if cmd.verb == "open" and self.live:
             # Opening apps and folders is done by the Freefall app client.
             res.error = "open needs the Freefall app client"
@@ -79,9 +82,133 @@ class Executor:
             res.error = type_refusal(len(cmd.args.get("text", "")), limit)
             if res.error:
                 return res
+        if (
+            cmd.verb == "type"
+            and self.live
+            and sys.platform == "win32"
+            and len(cmd.args.get("text", "")) >= PASTE_MIN_CHARS
+        ):
+            pasted = await self._paste_text(cmd, frame, res)
+            if pasted is not None:
+                return pasted
         try:
             mapping = Mapping.for_frame(frame) if frame is not None else None
             res.events = plan_events(cmd, mapping, deepcopy(self.held))
+        except Exception as exc:
+            res.error = str(exc)
+            return res
+        try:
+            await self._post_events(res)
+        except BaseException:
+            self.release_all()
+            raise
+        if res.error:
+            self.release_all()
+        res.posted_t = self.clock.now()
+        res.injected = self.live and res.error is None
+        return res
+
+    async def _paste_text(self, cmd: Command, frame: Frame | None, res: ExecResult) -> ExecResult | None:
+        """Long text on Windows: save the clipboard text, put `text` on the
+        clipboard, post Ctrl+V, give the target a moment to read it, then put
+        the previous clipboard text back. Returns None (nothing posted) when
+        the clipboard cannot be used, so the caller falls back to typing one
+        character at a time."""
+        try:
+            from ..brain.clipfile import get_clipboard_text, set_clipboard_text
+        except Exception:
+            return None
+        text = cmd.args.get("text", "")
+        try:
+            saved = get_clipboard_text()
+        except Exception:
+            saved = None
+        try:
+            set_clipboard_text(text)
+        except Exception:
+            return None
+
+        def restore() -> None:
+            if saved is not None and saved != text:
+                try:
+                    set_clipboard_text(saved)
+                except Exception:
+                    pass
+
+        try:
+            mapping = Mapping.for_frame(frame) if frame is not None else None
+            res.events = plan_events(
+                Command("press", {"keys": ["control", "v"]}, "", 0), mapping, deepcopy(self.held)
+            )
+            await self._post_events(res)
+        except BaseException:
+            self.release_all()
+            restore()
+            raise
+        if res.error:
+            self.release_all()
+            restore()
+            return res
+        res.posted_t = self.clock.now()
+        res.injected = self.live and res.error is None
+        try:
+            await asyncio.sleep(0.5)  # let the target app read the clipboard
+        finally:
+            restore()
+        return res
+
+    async def _execute_element(self, cmd: Command, frame: Frame | None, res: ExecResult) -> ExecResult:
+        """Run press #N / click #N / type #N "..." / focus #N from the UIA table.
+
+        Live mode re-reads the control now (uia_win.resolve_live) and clicks
+        its current centre; a control that vanished, turned disabled or can no
+        longer be told apart fails with `stale_target` so the planner gets that
+        feedback instead of the old coordinates being clicked. Dry-run plans
+        the coordinates recorded in the table without touching UIA."""
+        if sys.platform != "win32":
+            res.error = "element commands need a client with an element table"
+            return res
+        if frame is None:
+            res.error = "element command without a frame"
+            return res
+        el = cmd.args.get("element") if isinstance(cmd.args, dict) else None
+        if not isinstance(el, dict) or not all(k in el for k in ("x", "y", "w", "h")):
+            res.error = "stale_target: element description missing from the table"
+            return res
+        try:
+            if self.live:
+                from ..brain.uia_win import resolve_live
+
+                sx, sy = await asyncio.to_thread(resolve_live, el, frame)
+            else:
+                sx = int(el["x"] + el["w"] // 2)
+                sy = int(el["y"] + el["h"] // 2)
+        except Exception as exc:
+            if type(exc).__name__ == "StaleTarget":
+                res.error = f"stale_target: {exc}"
+            else:
+                res.error = f"element lookup failed: {exc}"
+            return res
+        text = cmd.args.get("text", "") if cmd.verb == "el_type" else ""
+        try:
+            mapping = Mapping.for_frame(frame)
+            cnt = 2 if cmd.verb == "el_double" else 1
+            click = Command("click", {"x": sx, "y": sy, "button": "left", "count": cnt}, "", 0)
+            evs = plan_events(click, mapping, deepcopy(self.held))
+            if cmd.verb == "el_double":
+                # Give Windows enough pause between click 1 and click 2 (80 ms)
+                for idx, _ev in enumerate(evs):
+                    if _ev.kind == "mouse_down" and idx > 1:
+                        evs.insert(idx, OSEvent("sleep", ms=80))
+                        break
+            if cmd.verb == "el_type":
+                limit = getattr(self.backend, "max_type_chars", None)
+                if limit is not None and len(text) > limit:
+                    res.error = type_refusal(len(text), limit)
+                    return res
+                evs.append(OSEvent("sleep", ms=80))
+                evs += plan_events(Command("type", {"text": text}, "", 0), mapping, deepcopy(self.held))
+            res.events = evs
         except Exception as exc:
             res.error = str(exc)
             return res

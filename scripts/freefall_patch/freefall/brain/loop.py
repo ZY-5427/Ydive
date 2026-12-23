@@ -64,6 +64,9 @@ from .prompt import build_context, system_prompt
 from .stream_guard import StreamGuard
 
 DEICTIC = re.compile(r"\b(this|that|these|those|here|there|it)\b", re.I)
+# Local patch (v12): roles a pixel click/double is never snapped onto: text is
+# read-only, sliders/spinners/headers are position-sensitive.
+_NO_SNAP_ROLES = {"text", "slider", "spinner", "header", "scrollbar"}
 # How long a run or batch that ends on an error, a cancel or a closed
 # connection waits for the move back and release that let go of the mouse.
 LET_GO_TIMEOUT_S = 3.0
@@ -99,6 +102,11 @@ ADOPT_NEVER = frozenset(
 )
 RETARGET_POLL_S = 0.05
 
+# v18 speed: prompt size caps for the accessibility element list (the full
+# table stays available to LineParser and the executor; only the prompt is
+# trimmed so a huge window does not slow every turn's prefill).
+MAX_PROMPT_ELEMENTS = 80
+MAX_PROMPT_ELEMENT_CHARS = 4800
 # Roles that keep keyboard focus once clicked or pressed (Return there
 # submits the field's form or does nothing; it presses no button).
 # "field" and "combobox": the roles the Rust clients (Windows, Linux) report.
@@ -109,7 +117,7 @@ def moves_focus(cmd: Command) -> bool:
     """A line after which keyboard focus may be somewhere else: the client's
     last focus report no longer counts until a newer one arrives."""
     v, a = cmd.verb, cmd.args
-    if v in ("el_focus", "el_type", "el_press", "click", "double", "drag", "open", "type"):
+    if v in ("el_focus", "el_type", "el_press", "el_double", "click", "double", "drag", "open", "type"):
         return True
     if v in ("hold", "release"):
         # Any key but a lone modifier: arrows, Escape, letters with a held
@@ -143,7 +151,7 @@ def keeps_app(
         return "x" not in a or isinstance(hit, dict)
     if v in ("wait", "say", "note", "point", "inspect", "type"):
         return True
-    if v in ("click", "double", "el_focus", "el_type", "el_press"):
+    if v in ("click", "double", "el_focus", "el_type", "el_press", "el_double"):
         el = a.get("element") if v.startswith("el_") else hit
         return clicks_keep_app and isinstance(el, dict) and el.get("role") in TEXT_ROLES
     if v == "press":
@@ -166,7 +174,7 @@ class BrainConfig:
     max_seconds: float = 120.0
     max_tokens: int = 600
     frames_per_turn: int = 1
-    app_response_timeout_s: float = 1.5
+    app_response_timeout_s: float = 0.6
     dry_run: bool = True
     verify_done: bool = True
     done_threshold: float = 0.5  # step_done below this: keep going, or report unverified
@@ -431,6 +439,8 @@ class Brain:
         self._pointer_at: tuple[int, int] | None = None
         self._focus: dict | None = None  # planned keyboard focus, None = unknown
         self._client_stale = False  # a line planned this turn moves focus: the client's report is old
+        self._stale_target = False  # an element line hit stale_target: skip this reply, replan next turn
+        self._shell_calls = 0  # local patch (v15): guarded shell lines run this task (capped)
         self._planned_held: set[str] = set()  # keys held once the planned lines have run
         # Bundle id of the app in front when the turn began, until a planned
         # line may bring another forward (`_plan`); None = unknown.
@@ -512,6 +522,26 @@ class Brain:
         # right after an action: a video, a ticker, an animated ad.
         self._changing_areas: list[list[int]] = []
         self._repeat_blocked: list[str] = []  # display lines for the stuck result
+        # v18 B9: same click / element press again while nothing changed ->
+        # feed back instead of clicking the same dead spot forever.
+        self._last_ineff_cmd: str | None = None
+        self._last_ineff_sig: str | None = None
+        self._last_ineff_changes: int | None = None
+        self._last_ineff_msg: str | None = None
+
+    def _click_sig(self, cmd: Command) -> str | None:
+        """Stable identity for a click / element press across turns (v18 B9)."""
+        a = cmd.args
+        if cmd.verb == "el_press":
+            el = a.get("element") or {}
+            if not isinstance(el, dict):
+                return None
+            cx = int(float(el.get("x", 0)) + float(el.get("w", 0)) / 2)
+            cy = int(float(el.get("y", 0)) + float(el.get("h", 0)) / 2)
+            return f"el:{el.get('role')}:{el.get('title') or el.get('name')}:{cx // 6}:{cy // 6}"
+        if "x" in a and "y" in a:
+            return f"{cmd.verb}:{round(float(a['x']) / 6)}:{round(float(a['y']) / 6)}"
+        return None
 
     # ------------------------------------------------------------------ utils
     def _log(self, type_: str, **fields) -> None:
@@ -575,6 +605,31 @@ class Brain:
         except Exception:
             return None
         return Mapping.for_frame(frame).to_shot(gx, gy)
+
+    def _frame_with_cursor_badge(self, frame: Frame, cursor_px) -> Frame:
+        """Draw a bright cyan crosshair ring at the current cursor position on the
+        screenshot copy sent to the model (never mutates the capture ring)."""
+        if cursor_px is None:
+            return frame
+        try:
+            import io
+            from PIL import Image, ImageDraw
+            cx, cy = int(cursor_px[0]), int(cursor_px[1])
+            im = Image.open(io.BytesIO(frame.jpeg)).convert("RGB")
+            draw = ImageDraw.Draw(im)
+            r = 15
+            draw.ellipse((cx - r - 2, cy - r - 2, cx + r + 2, cy + r + 2), outline=(0, 0, 0), width=4)
+            draw.ellipse((cx - r, cy - r, cx + r, cy + r), outline=(0, 230, 255), width=3)
+            draw.line((cx - r - 8, cy, cx - r // 2, cy), fill=(0, 230, 255), width=3)
+            draw.line((cx + r // 2, cy, cx + r + 8, cy), fill=(0, 230, 255), width=3)
+            draw.line((cx, cy - r - 8, cx, cy - r // 2), fill=(0, 230, 255), width=3)
+            draw.line((cx, cy + r // 2, cx, cy + r + 8), fill=(0, 230, 255), width=3)
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=85)
+            return Frame(buf.getvalue(), frame.width, frame.height, frame.t, frame.seq,
+                         frame.display, frame.changed, frame.diff, frame.label, dict(frame.meta))
+        except Exception:
+            return frame
 
     async def _decide(self, questions, *, text: str, images=()) -> list | None:
         if self.decider is None:
@@ -1042,31 +1097,74 @@ class Brain:
                 return
 
     def _snap(self, cmd: Command) -> Command:
-        """`point X Y` on an element of this turn's table becomes `point #N`:
-        the client then flies to the element's exact frame (re-read when it
-        runs) instead of the model's pixel guess. The smallest element under
-        the point wins; with none, the pixel point stays."""
+        """Snap pointer lines onto the element of this turn's table they aim at.
+
+        - `point X Y` on an element becomes `point #N`: the client then flies
+          to the element's exact frame (re-read when it runs) instead of the
+          model's pixel guess. The smallest element under the point wins.
+        - `click X Y` (left, once) on an enabled named control becomes
+          `press #N`; `double X Y` keeps the gesture at the control's exact
+          centre. Only when the point sits inside the middle 70% of the
+          control: a click near an edge may target a position (slider, text
+          line), and is left as written. The executor re-reads the live
+          control before acting, so a control that moved is not clicked at
+          its old coordinates."""
         table = self.table
-        if table is None or cmd.verb != "point_at":
+        if table is None:
             return cmd
-        x, y = cmd.args["x"], cmd.args["y"]
-        hits = [
-            (el["w"] * el["h"], n, el)
-            for n, el in table.elements.items()
-            if el["x"] <= x < el["x"] + el["w"] and el["y"] <= y < el["y"] + el["h"]
-        ]
+        if cmd.verb == "point_at":
+            x, y = cmd.args["x"], cmd.args["y"]
+            hits = [
+                (el["w"] * el["h"], n, el)
+                for n, el in table.elements.items()
+                if el["x"] <= x < el["x"] + el["w"] and el["y"] <= y < el["y"] + el["h"]
+            ]
+            if not hits:
+                return cmd
+            _, n, el = min(hits, key=lambda h: (h[0], h[1]))
+            label = cmd.args.get("label") or element_name(el)[:MAX_LABEL_CHARS]
+            line = f"point #{n}" + (f" {quote(cmd.args['label'])}" if cmd.args.get("label") else "")
+            return Command(
+                "el_point",
+                {"el": n, "element": el, "table": table.table, "label": label},
+                line,
+                cmd.index,
+                source=cmd.as_written,
+            )
+        if cmd.verb not in ("click", "double"):
+            return cmd
+        a = cmd.args
+        x, y = a.get("x"), a.get("y")
+        if not isinstance(x, (int, float)) or not isinstance(y, (int, float)):
+            return cmd
+        if cmd.verb == "click" and (a.get("button", "left") != "left" or a.get("count", 1) != 1):
+            return cmd
+        hits = []
+        for n, el in table.elements.items():
+            if el.get("enabled") is False:
+                continue
+            if str(el.get("role") or "") in _NO_SNAP_ROLES:
+                continue
+            if not (el["x"] <= x < el["x"] + el["w"] and el["y"] <= y < el["y"] + el["h"]):
+                continue
+            cx, cy = el["x"] + el["w"] / 2.0, el["y"] + el["h"] / 2.0
+            if abs(x - cx) > max(4.0, 0.35 * el["w"]) or abs(y - cy) > max(4.0, 0.35 * el["h"]):
+                continue
+            hits.append((el["w"] * el["h"], n, el, cx, cy))
         if not hits:
             return cmd
-        _, n, el = min(hits, key=lambda h: (h[0], h[1]))
-        label = cmd.args.get("label") or element_name(el)[:MAX_LABEL_CHARS]
-        line = f"point #{n}" + (f" {quote(cmd.args['label'])}" if cmd.args.get("label") else "")
-        return Command(
-            "el_point",
-            {"el": n, "element": el, "table": table.table, "label": label},
-            line,
-            cmd.index,
-            source=cmd.as_written,
-        )
+        _, n, el, cx, cy = min(hits, key=lambda h: (h[0], h[1]))
+        if cmd.verb == "click":
+            return Command(
+                "el_press",
+                {"el": n, "element": el, "table": table.table},
+                f"press #{n}",
+                cmd.index,
+                source=cmd.as_written,
+            )
+        args = dict(a)
+        args["x"], args["y"] = int(round(cx)), int(round(cy))
+        return Command("double", args, f"double {args['x']} {args['y']}", cmd.index, source=cmd.as_written)
 
     def _stopping(self) -> bool:
         """The kill switch or an interrupt is set, outside the move back and
@@ -1338,6 +1436,37 @@ class Brain:
             self._log("repeat_skipped", line=cmd.raw)
             self._finish_timing(timing)
             return
+        # v18 B9: a click on the exact same spot / element again while the
+        # screen has not changed since the last try is almost always a miss:
+        # refuse it locally with actionable feedback instead of burning a turn.
+        click_sig = self._click_sig(cmd) if cmd.verb in ("click", "double", "el_press", "el_double") else None
+        if click_sig:
+            sig = click_sig
+            changes_now = getattr(self.ring, "changes", None)
+            if (
+                sig
+                and sig == self._last_ineff_sig
+                and self._last_ineff_changes is not None
+                and changes_now is not None
+                and changes_now <= self._last_ineff_changes
+            ):
+                self._not_run(cmd)
+                if assessment is not None:
+                    assessment.cancel()
+                await self.gate.finalize(cmd, Verdict("deny", "same click changed nothing"))
+                timing.dispatched_t = self.clock.now()
+                timing.extra["verdict"] = "deny"
+                timing.extra["ineffective_click"] = True
+                msg = self._last_ineff_msg or (
+                    "That exact click did not change the screen. Do not click the same spot again: "
+                    "re-read the screenshot, pick a different target/control, or use keyboard/accessibility."
+                )
+                self.feedback.append(msg)
+                self.confirmed.append(f"{cmd.as_written} (skipped: same click, no screen change)")
+                self.print(f"  SKIPPED {cmd.raw}: same click with no screen change")
+                self._log("ineffective_click", line=cmd.raw, sig=sig)
+                self._finish_timing(timing)
+                return
         self._showed = True
         if cmd.verb == "inspect":
             self._inspected = True
@@ -1348,6 +1477,50 @@ class Brain:
             if assessment is not None:
                 assessment.cancel()
             self._clipboard(cmd, timing)
+            return
+        if cmd.verb == "shell":
+            # Local patch (v15): guarded local shell/code fast lane (no input
+            # posted, no gate/executor involved; destructive commands refused).
+            if assessment is not None:
+                assessment.cancel()
+            self._shell(cmd, timing)
+            return
+        if cmd.verb == "materials":
+            # Local patch (v16): read one 资料夹 file (only when this task was
+            # started with 资料夹 in the utterance; see materials.allowed()).
+            if assessment is not None:
+                assessment.cancel()
+            self._materials(cmd, timing)
+            return
+        if cmd.verb == "open" and sys.platform == "win32":
+            # Local patch: Windows CLI can open folders/files/URLs/apps itself.
+            if assessment is not None:
+                assessment.cancel()
+            from .native_win import shell_open
+
+            self._fast_action(
+                cmd, timing, lambda: shell_open(cmd.args["text"], dry_run=bool(self.cfg.dry_run))
+            )
+            return
+        if cmd.verb == "window" and sys.platform == "win32":
+            # Local patch: focus an existing window instead of hunting taskbar icons.
+            if assessment is not None:
+                assessment.cancel()
+            from .native_win import focus_window
+
+            self._fast_action(
+                cmd, timing, lambda: focus_window(cmd.args["text"], dry_run=bool(self.cfg.dry_run))
+            )
+            return
+        if cmd.verb == "web":
+            # Local patch: browser fast lane through BrowserSkill CLI (bsk).
+            if assessment is not None:
+                assessment.cancel()
+            from .webbridge import run_web
+
+            self._fast_action(
+                cmd, timing, lambda: run_web(cmd.args, dry_run=bool(self.cfg.dry_run))
+            )
             return
         if cmd.verb == "point":
             if assessment is not None:
@@ -1487,6 +1660,16 @@ class Brain:
                 self._last_mutating_cmd, self._changes_at_mutation = cmd, changes0
                 self._seq_at_mutation = seq0
                 self._last_posted_client_t = res.posted_client_t
+                # v18 fixed (B9): only arm the same-click guard after the input
+                # actually posted successfully; failed/stale clicks leave no
+                # baseline that could block a later valid attempt.
+                if click_sig and changes0 is not None:
+                    self._last_ineff_sig = click_sig
+                    self._last_ineff_changes = changes0
+                    self._last_ineff_msg = (
+                        f"{cmd.raw} did not change the screen. Do not repeat the same click: "
+                        "re-read the screenshot, choose another target/control, or use keyboard/accessibility."
+                    )[:260]
         status = "ok" if res.error is None else f"error: {res.error}"
         if self.cfg.dry_run and res.events:
             status = "ok, simulated"
@@ -1508,7 +1691,15 @@ class Brain:
             if cmd.verb in draw.ALL_DRAW_VERBS:
                 self.draw_budget.release(cmd)  # not on screen: its kept slot is free
             self.feedback.append(f"{cmd.as_written} failed: {res.error}")
-            self._stop_on_refused(cmd, f"{cmd.verb} failed: {res.error}")
+            if res.error.startswith("stale_target"):
+                # Local patch (v12): the control behind #N changed. Nothing
+                # was clicked. Stop the rest of this reply (its later lines
+                # assumed #N worked) and let the planner pick again next turn
+                # from the fresh screenshot and Elements list; not a run stop.
+                self._stale_target = True
+                self.interrupted.set()
+            else:
+                self._stop_on_refused(cmd, f"{cmd.verb} failed: {res.error}")
         self._finish_timing(timing)
 
     def _stop_on_refused(self, cmd: Command, why: str) -> None:
@@ -1621,6 +1812,38 @@ class Brain:
             ok = self.tasks.done(cmd.args["id"])
             self.feedback.append(f"task #{cmd.args['id']} {'done' if ok else 'not found'}")
 
+    def _fast_action(self, cmd: Command, timing: ActionTiming, fn) -> None:
+        """Local patch: run one fast local action (open/window/web) without input."""
+        timing.dispatched_t = self.clock.now()
+        changes0 = getattr(self.ring, "changes", None)
+        seq0 = getattr(self.ring, "seq", None)
+        try:
+            msg = fn()
+        except Exception as exc:
+            err = str(exc) or exc.__class__.__name__
+            timing.extra["error"] = err
+            self.confirmed.append(f"{cmd.as_written} (error: {err})")
+            self.feedback.append(f"{cmd.as_written} failed: {err}")
+            self.print(f"  {cmd.verb} failed: {err[:160]}")
+            self._log(f"{cmd.verb}_error", line=cmd.as_written, error=err[:500])
+            self._finish_timing(timing)
+            return
+        timing.extra["verdict"] = "allow"
+        self.confirmed.append(f"{cmd.as_written} (ok)")
+        self.feedback.append(msg)
+        self.print(f"  {cmd.verb}: {msg[:140].replace(chr(10), ' ')}")
+        self._log(cmd.verb, line=cmd.as_written)
+        # v18 fixed: fast actions (open/window/web) are mutating UI actions
+        # too; give _settle/_watch the same tracking as executor lines.
+        if not self.cfg.dry_run and cmd.verb in MUTATING:
+            self._last_dispatch_t = timing.dispatched_t
+            self._last_dispatch_client_t = None
+            self._last_mutating_cmd = cmd
+            self._changes_at_mutation = changes0
+            self._seq_at_mutation = seq0
+            self._last_posted_client_t = None
+        self._finish_timing(timing)
+
     def _clipboard(self, cmd: Command, timing: ActionTiming) -> None:
         """Local patch: load a local csv/tsv/txt table onto the clipboard."""
         from .clipfile import put_file_on_clipboard
@@ -1643,6 +1866,75 @@ class Brain:
         self.feedback.append(msg)
         self.print(f"  clipboard: {msg}")
         self._log("clipboard", path=spec)
+        self._finish_timing(timing)
+
+    MAX_SHELL_CALLS = 8
+
+    def _materials(self, cmd: Command, timing: ActionTiming) -> None:
+        """Local patch (v16): read one file from the user's 资料夹.
+
+        Only allowed when the daemon saw 资料夹 in the user's utterance and
+        passed FREEFALL_MATERIALS_OK=1; otherwise refused with a short
+        message. Content comes back as data (wrapped) for the next turn."""
+        from .materials import read_material
+
+        spec = cmd.args.get("text", "")
+        timing.dispatched_t = self.clock.now()
+        try:
+            msg = read_material(spec, dry_run=bool(self.cfg.dry_run))
+        except Exception as exc:
+            err = str(exc) or exc.__class__.__name__
+            timing.extra["error"] = err
+            shown = f"materials {spec.strip()[:60]}"
+            self.confirmed.append(f"{shown} (error: {err[:120]})")
+            self.feedback.append(f"{shown} failed: {err}")
+            self.print(f"  materials failed: {err[:300]}")
+            self._log("materials_error", error=err[:300])
+            self._finish_timing(timing)
+            return
+        timing.extra["verdict"] = "allow"
+        shown = f"materials {spec.strip()[:60]}"
+        self.confirmed.append(f"{shown} (ok)")
+        self.feedback.append(msg)
+        self.print(f"  materials: {msg[:200]}")
+        self._log("materials", chars=len(msg))
+        self._finish_timing(timing)
+
+    def _shell(self, cmd: Command, timing: ActionTiming) -> None:
+        """Local patch (v15): run one guarded shell/code command line locally.
+
+        Simple/medium deterministic work (python-docx / openpyxl / python-pptx
+        output, listing files, reading text, arithmetic) runs here in the
+        Desktop folder with a 40 s timeout; delete/system/download commands
+        are refused by shell_win.check_shell(). Output comes back as Feedback
+        for the next turn."""
+        from .shell_win import run_shell
+
+        text = cmd.args.get("text", "")
+        timing.dispatched_t = self.clock.now()
+        try:
+            self._shell_calls += 1
+            if self._shell_calls > self.MAX_SHELL_CALLS:
+                raise ValueError(
+                    f"too many shell commands this task (max {self.MAX_SHELL_CALLS}); finish with the files you have"
+                )
+            msg = run_shell(text, dry_run=bool(self.cfg.dry_run))
+        except Exception as exc:
+            err = str(exc) or exc.__class__.__name__
+            timing.extra["error"] = err
+            shown = f"shell {text.strip()[:120]}"
+            self.confirmed.append(f"{shown} (error: {err[:120]})")
+            self.feedback.append(f"{shown} failed: {err}")
+            self.print(f"  shell failed: {err[:300]}")
+            self._log("shell_error", error=err[:300])
+            self._finish_timing(timing)
+            return
+        timing.extra["verdict"] = "allow"
+        shown = f"shell {text.strip()[:120]}"
+        self.confirmed.append(f"{shown} (ok)")
+        self.feedback.append(msg)
+        self.print(f"  shell: {msg[:300]}")
+        self._log("shell", chars=len(msg))
         self._finish_timing(timing)
 
     def _inspect(self, cmd: Command, frame: Frame) -> None:
@@ -1687,12 +1979,43 @@ class Brain:
                 chain = []
             if chain:
                 self.feedback.append(f"AX at inspect {box} center: " + " < ".join(e.label() for e in chain[:3]))
+        # Local patch (v12): name the controls that sit inside the inspected
+        # region (same ids as this turn's Elements list) so the model can use
+        # press #N / click #N or read the exact @x,y instead of only eyeballing
+        # the zoomed grid.
+        table = self.table
+        if table is not None and len(table):
+            inside = []
+            for n, el in table.elements.items():
+                cx, cy = el["x"] + el["w"] / 2.0, el["y"] + el["h"] / 2.0
+                if left <= cx < right and top <= cy < bottom:
+                    if self.space == NORM1000:
+                        px = round(cx * 1000 / max(1, frame.width))
+                        py = round(cy * 1000 / max(1, frame.height))
+                    else:
+                        px, py = int(round(cx)), int(round(cy))
+                    inside.append(f"#{n} {element_describe(el)} @{px},{py}")
+            if inside:
+                self.feedback.append(
+                    "Elements inside this inspect region (same ids as the Elements list): "
+                    + "; ".join(inside[:12])
+                )
+
+    def _response_timeout_for(self, cmd: Command | None) -> float:
+        """v18 fixed: shared settle/watcher timeout by action type."""
+        wait_s = self.cfg.app_response_timeout_s
+        if cmd is not None:
+            if cmd.verb in ("open", "window", "web"):
+                wait_s = max(wait_s, 1.2)
+            elif cmd.verb in ("press", "el_press", "el_double"):
+                wait_s = max(wait_s, 0.9)
+        return wait_s
 
     # -------------------------------------------------------------- app watch
-    async def _watch_app_response(self, timing: ActionTiming) -> None:
+    async def _watch_app_response(self, timing: ActionTiming, cmd: Command | None = None) -> None:
         if timing.dispatched_t is None:
             return
-        f = await self.ring.wait_change_after(timing.dispatched_t, self.cfg.app_response_timeout_s)
+        f = await self.ring.wait_change_after(timing.dispatched_t, self._response_timeout_for(cmd))
         if f is not None:
             timing.app_response_t = f.t
             timing.extra["app_frame_seq"] = f.seq
@@ -1749,17 +2072,21 @@ class Brain:
         # after the frame); none when the client sends no tables or its newest
         # one is for another frame size.
         self.table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
-        # Local patch: no client accessibility table in CLI/full-screen mode, so
-        # read the foreground window + taskbar/tray through Windows UI Automation
-        # and hand the planner exact named controls with their grid centres.
-        uia_lines: list[str] = []
+        # Local patch (v12): no client accessibility table in CLI/full-screen
+        # mode, so read popups + the foreground window + taskbar/tray through
+        # Windows UI Automation as an ElementTable: numbered lines plus the
+        # frame-pixel rect/enabled flag. The planner can then act by id
+        # (press #N / click #N / type #N "..." / focus #N) and the local
+        # executor re-reads the live control before clicking its centre.
         if self.elements is None and not self.cfg.guide:
             try:
-                from .uia_win import element_lines as _uia_element_lines
+                from .uia_win import element_table as _uia_element_table
 
-                uia_lines = await asyncio.to_thread(_uia_element_lines, frame, self.space)
+                uia_table = await asyncio.to_thread(_uia_element_table, frame, self.space)
             except Exception:
-                uia_lines = []
+                uia_table = None
+            if uia_table is not None:
+                self.table = uia_table
         # A new turn: lines that move focus have run, and client_focus() reads
         # their time against the client's reports instead.
         self._client_stale = False
@@ -1787,6 +2114,17 @@ class Brain:
             )
         cursor_px = self._cursor_px(frame)
         a = self.tasks.get(self.note_task_id) if self.note_task_id is not None else self.tasks.active()
+        el_lines = table.lines(self.space, limit=MAX_PROMPT_ELEMENTS) if table else None
+        el_chars = 0
+        if el_lines:
+            kept: list[str] = []
+            for line in el_lines:
+                if kept and el_chars + len(line) + 1 > MAX_PROMPT_ELEMENT_CHARS:
+                    break
+                kept.append(line)
+                el_chars += len(line) + 1
+            el_lines = kept
+        el_cut = bool(table and (table.truncated or len(el_lines or []) < len(table)))
         parts = dict(
             task=self.task,
             frame=frame,
@@ -1802,8 +2140,8 @@ class Brain:
             hints=self.hints,
             dry_run=self.cfg.dry_run,
             space=self.space,
-            elements=table.lines(self.space) if table else (uia_lines or None),
-            elements_truncated=bool(table and table.truncated),
+            elements=el_lines,
+            elements_truncated=el_cut,
             guide=self.cfg.guide,
             app_notes=self.app_notes.for_app(self.notes_app()) if self.app_notes else None,
         )
@@ -1813,7 +2151,7 @@ class Brain:
             **{**parts, "hints": [h for h in self.hints if h not in self.private_hints], "app_notes": None}
         )
         self.feedback = []
-        images = list(frames) + self.extra_images
+        images = [self._frame_with_cursor_badge(f, cursor_px) for f in frames] + list(self.extra_images)
         self.extra_images = []
         prompt = system_prompt(
             self.space,
@@ -1838,7 +2176,7 @@ class Brain:
             frame_t=frame.t,
             request_t=request_t,
             context=logged,
-            elements=len(table) if table else len(uia_lines),
+            elements=len(table) if table else 0,
         )
 
         parser = LineParser(width=frame.width, height=frame.height, space=self.space, elements=table if table else None)
@@ -1860,7 +2198,7 @@ class Brain:
                 if cmd.verb in MUTATING and timing.extra.get("verdict") != "deny":
                     self._turn_mutated = True
                 if not self.cfg.dry_run and cmd.verb in MUTATING:
-                    w = asyncio.create_task(self._watch_app_response(timing))
+                    w = asyncio.create_task(self._watch_app_response(timing, cmd))
                     watchers.append(w)
                     self._watchers.append(w)
 
@@ -2184,9 +2522,17 @@ class Brain:
         when each frame was captured, that frame counts (ring.shows_after)."""
         no_change = False
         if not self.cfg.dry_run and self._last_dispatch_t is not None:
+            # v18 A1: fast default (0.6 s); app/window opens and key submits
+            # legitimately need a little longer before the first frame changes.
+            cmd_wait = self._last_mutating_cmd
+            wait_s = self._response_timeout_for(cmd_wait)
             changed = await self.ring.wait_change_after(
-                self._last_dispatch_t, self.cfg.app_response_timeout_s, client_t=self._last_dispatch_client_t
+                self._last_dispatch_t, wait_s, client_t=self._last_dispatch_client_t
             )
+            if changed is not None:
+                # v18 A1: let the first frame of the change land before the
+                # next turn captures/encodes (capture runs ~4 fps).
+                await asyncio.sleep(0.05)
             moved = self._moved_since_mutation(self._last_posted_client_t)
             if changed is None and not moved and self._last_mutating_cmd is not None:
                 cmd = self._last_mutating_cmd
@@ -2197,7 +2543,7 @@ class Brain:
                         "In web browsers or background mode, Return may not submit the form: "
                         "try clicking the Search or Submit button or focusing the field first."
                     )
-                elif cmd.verb in ("click", "double", "el_press"):
+                elif cmd.verb in ("click", "double", "el_press", "el_double"):
                     no_change = True
                     self.feedback.append(
                         f"No visible screen change after {cmd.as_written}. "
@@ -2388,11 +2734,21 @@ class Brain:
                 released = self.executor.release_all()
                 if released:
                     self.print(f"released held input: {' '.join(e.describe() for e in released)}")
-                self.print("interrupted: waiting for the user to be idle for 1.5 s")
-                while self.user_idle and self.user_idle() < 1.5 and not self.killswitch.stopped:
-                    await asyncio.sleep(0.1)
-                self.interrupted.clear()
-                self.feedback.append("The user interrupted; re-check the screen before acting.")
+                if self._stale_target:
+                    # Local patch (v12): an element line hit stale_target; the
+                    # rest of that reply was skipped, nothing was clicked.
+                    self._stale_target = False
+                    self.interrupted.clear()
+                    self.feedback.append(
+                        "The control changed or disappeared before it was clicked (stale_target). "
+                        "Use this turn's screenshot and Elements list to pick the target again."
+                    )
+                else:
+                    self.print("interrupted: waiting for the user to be idle for 1.5 s")
+                    while self.user_idle and self.user_idle() < 1.5 and not self.killswitch.stopped:
+                        await asyncio.sleep(0.1)
+                    self.interrupted.clear()
+                    self.feedback.append("The user interrupted; re-check the screen before acting.")
             if (why := await self._wait_frames()) is not None:
                 result.status, result.error = "error", f"the app stopped sending the screen: {why}"
                 self.print(f"stopped: {result.error}")

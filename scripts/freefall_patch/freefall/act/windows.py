@@ -228,28 +228,86 @@ class WindowsBackend:
             flags |= KEYEVENTF_EXTENDEDKEY
         return [_key_input(vk=vk, scan=scan, flags=flags)]
 
+    def _smooth_move_inputs(self, x: float, y: float) -> list[INPUT]:
+        """Interpolate from current cursor position (8-10 steps over ~140 ms) so
+        the user sees the pointer glide instead of teleporting."""
+        try:
+            pt = wintypes.POINT()
+            self._user32.GetCursorPos(ctypes.byref(pt))
+            x0, y0 = float(pt.x), float(pt.y)
+        except Exception:
+            x0, y0 = x, y
+        dist = abs(x - x0) + abs(y - y0)
+        steps = 1 if dist < 12 else (5 if dist < 80 else 9)
+        if steps <= 1:
+            return self._move_inputs(x, y)
+        for i in range(1, steps):
+            xi = x0 + (x - x0) * i / steps
+            yi = y0 + (y - y0) * i / steps
+            self._dispatch(self._move_inputs(xi, yi))
+            time.sleep(0.014)
+        return self._move_inputs(x, y)
+
+    def _click_ripple(self, button: str) -> None:
+        """Brief colored ring at click point (daemon thread, never blocks input)."""
+        try:
+            import threading
+            threading.Thread(target=self._ring_overlay_worker, args=(button,), daemon=True).start()
+        except Exception:
+            pass
+
+    def _ring_overlay_worker(self, button: str) -> None:
+        try:
+            import tkinter as tk
+            pt = wintypes.POINT()
+            self._user32.GetCursorPos(ctypes.byref(pt))
+            color = '#00D4FF' if button == 'left' else '#FF9F0A'
+            for radius, ms in ((18, 70), (30, 80), (42, 90)):
+                root = tk.Tk()
+                root.overrideredirect(True)
+                root.attributes('-topmost', True)
+                try:
+                    root.attributes('-transparentcolor', '#010203')
+                except Exception:
+                    pass
+                size = (radius + 6) * 2
+                root.geometry(f'{size}x{size}+{int(pt.x) - size // 2}+{int(pt.y) - size // 2}')
+                cv = tk.Canvas(root, width=size, height=size, bg='#010203', highlightthickness=0, bd=0)
+                cv.pack()
+                cv.create_oval(6, 6, size - 6, size - 6, outline=color, width=3)
+                root.update_idletasks()
+                try:
+                    hwnd = root.winfo_id()
+                    top = ctypes.windll.user32.GetAncestor(hwnd, 2) or hwnd
+                    ctypes.windll.user32.SetWindowDisplayAffinity(top, 0x11)  # WDA_EXCLUDEFROMCAPTURE
+                except Exception:
+                    pass
+                root.update()
+                time.sleep(ms / 1000.0)
+                root.destroy()
+        except Exception:
+            pass
+
     def post(self, e: OSEvent) -> None:
-        if e.kind == "sleep":
+        if e.kind == 'sleep':
             time.sleep(e.ms / 1000.0)
             return
-        if e.kind in {"mouse_move", "mouse_drag", "mouse_down", "mouse_up", "scroll"}:
+        if e.kind in {'mouse_move', 'mouse_drag', 'mouse_down', 'mouse_up', 'scroll'}:
             inputs: list[INPUT] = []
-            # Mouse down/up and scroll act at the cursor: position it first when
-            # the event carries coordinates, matching QuartzBackend's placement.
-            if e.x is not None and e.y is not None:
+            if e.kind == 'mouse_move' and e.x is not None and e.y is not None:
+                self._dispatch(self._smooth_move_inputs(e.x, e.y))
+            elif e.x is not None and e.y is not None:
                 inputs += self._move_inputs(e.x, e.y)
-            if e.kind == "mouse_down":
+            if e.kind == 'mouse_down':
                 if e.button not in BUTTON_DOWN:
-                    raise ValueError(f"unknown mouse button {e.button!r}")
+                    raise ValueError(f'unknown mouse button {e.button!r}')
                 inputs.append(_mouse_input(BUTTON_DOWN[e.button]))
-            elif e.kind == "mouse_up":
+            elif e.kind == 'mouse_up':
                 if e.button not in BUTTON_UP:
-                    raise ValueError(f"unknown mouse button {e.button!r}")
+                    raise ValueError(f'unknown mouse button {e.button!r}')
                 inputs.append(_mouse_input(BUTTON_UP[e.button]))
-            elif e.kind == "scroll":
-                # OSEvent scroll deltas are CGEvent line units: vertical negative
-                # = down (Windows wheel negative = down), horizontal positive =
-                # left (Windows HWHEEL positive = right).
+                self._click_ripple(e.button)
+            elif e.kind == 'scroll':
                 if e.dy:
                     inputs.append(_mouse_input(MOUSEEVENTF_WHEEL, data=e.dy * WHEEL_DELTA))
                 if e.dx:

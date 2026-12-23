@@ -7,15 +7,19 @@ the taskbar/tray) in cached COM calls and give the model numbered lines:
     #98 button "微信" @867,978
 
 Names are exact control names (Name, else HelpText tooltip), and @x,y is the
-control's centre in the same 0-1000 grid the screenshot uses, so `click 435 52`
-lands on the very centre of the named tab/button/icon instead of the model
-eyeballing labels or tray icons ("插入" clicked as "开始"/"绘图", 微信 clicked as
-Wi-Fi).  Idea adapted from OpenUltron's Pilot (MIT) and Freefall's own
-accessibility element table.
+control's centre in the same 0-1000 grid the screenshot uses.  Since v12 the
+same scan is handed to the planner as an `elements.ElementTable`
+(`element_table()`), so it can also act by id — `press #N`, `click #N`,
+`type #N "text"`, `focus #N` — and `resolve_live()` re-reads the control just
+before clicking its exact centre (refusing stale targets).  Popup menus are
+listed first and marked `(in open menu)`/`(in open popover)` so a control on
+top wins over a same-named one behind it.  Idea adapted from OpenUltron's
+Pilot (MIT), StarDive's element table and Freefall's own accessibility
+element table.
 
 Only standard, named, actionable controls on the captured display are listed.
 Plain text controls are listed (role "text") only to read state/results, never
-to click.  Never raises: any UIA failure simply yields an empty list.
+to click.  Never raises: any UIA failure simply yields an empty list / None.
 """
 
 from __future__ import annotations
@@ -54,8 +58,8 @@ _ACTION_ROLES = {
 _TEXT_TYPE = 50020
 
 # Name, ControlType, BoundingRectangle, IsOffscreen, IsPassword,
-# LocalizedControlType, HelpText
-_PROPS = (30005, 30003, 30001, 30022, 30019, 30004, 30013)
+# LocalizedControlType, HelpText, IsEnabled
+_PROPS = (30005, 30003, 30001, 30022, 30019, 30004, 30013, 30010)
 
 # Our own HUD / other Tk helper windows must not become the element source.
 _SKIP_CLASSES = {"TkTopLevel", "TkChild"}
@@ -227,6 +231,21 @@ def _clean(name: str) -> str:
     return " ".join((name or "").split())[:MAX_NAME]
 
 
+def _shot_rect(mapping, r):
+    """UIA rect (global physical px) -> (x, y, w, h) in screenshot pixels, clamped."""
+    left = max(r.left, mapping.origin_x)
+    top = max(r.top, mapping.origin_y)
+    right = min(r.right, mapping.origin_x + mapping.width_pt)
+    bottom = min(r.bottom, mapping.origin_y + mapping.height_pt)
+    if right <= left or bottom <= top:
+        return None
+    p1 = mapping.to_shot(left, top)
+    p2 = mapping.to_shot(right - 0.001, bottom - 0.001)
+    if p1 is None or p2 is None:
+        return None
+    return p1[0], p1[1], max(1, p2[0] - p1[0] + 1), max(1, p2[1] - p1[1] + 1)
+
+
 def _collect(
     auto,
     U,
@@ -237,10 +256,15 @@ def _collect(
     quote,
     max_action: int,
     max_text: int,
+    layer: str = "",
 ):
-    """Walk one window's cached UIA tree. Returns (actionable, texts)."""
-    actionable: list[tuple[str, str, int, int, int]] = []
-    texts: list[tuple[str, int, int]] = []
+    """Walk one window's cached UIA tree.
+
+    Returns (actionable, texts) as dicts: actionable items carry role, name,
+    grid centre (gx, gy), area, frame-pixel rect, enabled and layer; texts
+    carry name, gx, gy and rect. `layer` marks popup elements (menu/popover)."""
+    actionable: list[dict] = []
+    texts: list[dict] = []
     seen_text: set[str] = set()
     win = auto.ControlFromHandle(hwnd)
     if win is None:
@@ -272,6 +296,10 @@ def _collect(
             r = e.CachedBoundingRectangle
             raw = e.CachedName or e.CachedHelpText or ""
             password = bool(e.CachedIsPassword)
+            try:
+                enabled = bool(e.CachedIsEnabled)
+            except Exception:
+                enabled = True
         except Exception:
             continue  # the control went away mid-read
         name = _clean(raw)
@@ -279,27 +307,29 @@ def _collect(
             cx = (r.left + r.right) // 2
             cy = (r.top + r.bottom) // 2
             if box.left <= cx <= box.right and box.top <= cy <= box.bottom:
-                shot = mapping.to_shot(cx, cy)
-                if shot is not None:
+                rect = _shot_rect(mapping, r)
+                if rect is not None:
+                    sx, sy, sw, sh = rect
+                    scx, scy = sx + sw // 2, sy + sh // 2
                     if space == "norm1000":
-                        gx = round(shot[0] * 1000 / max(1, frame.width))
-                        gy = round(shot[1] * 1000 / max(1, frame.height))
+                        gx = round(scx * 1000 / max(1, frame.width))
+                        gy = round(scy * 1000 / max(1, frame.height))
                     else:
-                        gx, gy = shot
+                        gx, gy = scx, scy
                     role = _ACTION_ROLES.get(ct)
                     if role and not password and len(actionable) < max_action:
                         area = (r.right - r.left) * (r.bottom - r.top)
-                        key = (role, name)
-                        if (
-                            actionable
-                            and (actionable[-1][0], actionable[-1][1]) == key
-                            and area > actionable[-1][4]
-                        ):
+                        item = {
+                            "role": role, "name": name, "gx": gx, "gy": gy, "area": area,
+                            "rect": rect, "enabled": enabled, "layer": layer,
+                        }
+                        prev = actionable[-1] if actionable else None
+                        if prev and (prev["role"], prev["name"]) == (role, name) and area > prev["area"]:
                             pass  # outer wrapper of a same-named control: keep the inner one
-                        elif actionable and (actionable[-1][0], actionable[-1][1]) == key:
-                            actionable[-1] = (role, name, gx, gy, area)
+                        elif prev and (prev["role"], prev["name"]) == (role, name):
+                            actionable[-1] = item
                         else:
-                            actionable.append((role, name, gx, gy, area))
+                            actionable.append(item)
                     elif (
                         ct == _TEXT_TYPE
                         and len(texts) < max_text
@@ -307,7 +337,7 @@ def _collect(
                         and name not in seen_text
                     ):
                         seen_text.add(name)
-                        texts.append((name, gx, gy))
+                        texts.append({"name": name, "gx": gx, "gy": gy, "rect": rect})
         try:
             kids = e.GetCachedChildren()
         except Exception:
@@ -321,75 +351,207 @@ def _collect(
     return actionable, texts
 
 
-def _pack(actionable, texts, quote) -> list[str]:
-    """Number and format the combined lists; drop text copies of listed controls."""
-    actionable, texts = list(actionable), list(texts)
-    out: list[str] = []
+def _table_elements(actionable, texts) -> dict[int, dict]:
+    """Numbered ElementTable entries from the collected controls (1-based)."""
+    out: dict[int, dict] = {}
     n = 0
-    for role, name, gx, gy, _area in actionable:
+    for a in actionable:
         n += 1
-        out.append(f"#{n} {role} {quote(name)} @{gx},{gy}")
-    for name, gx, gy in texts:
+        rx, ry, rw, rh = a["rect"]
+        el = {"role": a["role"], "title": a["name"], "x": rx, "y": ry, "w": rw, "h": rh}
+        if a.get("enabled") is False:
+            el["enabled"] = False
+        if a.get("layer"):
+            el["layer"] = a["layer"]
+        out[n] = el
+    for t in texts:
         if any(
-            a[1] == name and abs(a[2] - gx) <= 25 and abs(a[3] - gy) <= 25
+            a["name"] == t["name"] and abs(a["gx"] - t["gx"]) <= 25 and abs(a["gy"] - t["gy"]) <= 25
             for a in actionable
         ):
             continue
         n += 1
-        out.append(f"#{n} text {quote(name)} @{gx},{gy}")
+        rx, ry, rw, rh = t["rect"]
+        out[n] = {"role": "text", "title": t["name"], "x": rx, "y": ry, "w": rw, "h": rh}
     return out
 
 
-def element_lines(frame, space: str = "norm1000") -> list[str]:
-    """Prompt lines for the foreground window + taskbar/tray controls, or []."""
-    if sys.platform != "win32":
-        return []
+def _scan(auto, U, mapping, frame, space, quote):
+    """Collect popup layers first (menus/popovers sit on top), then the front
+    window, then the taskbar/tray. Returns (actionable, texts)."""
+    fg = _foreground_window()
+    actionable: list[dict] = []
+    texts: list[dict] = []
+    seen_pos: set[tuple] = set()
+
+    def take(hwnd: int, max_action: int, max_text: int, layer: str = "") -> int:
+        before = len(actionable)
+        try:
+            act, txt = _collect(auto, U, hwnd, mapping, frame, space, quote, max_action, max_text, layer)
+        except Exception:
+            return 0
+        for item in act:
+            key = (item["role"], item["name"], item["gx"], item["gy"])
+            if key not in seen_pos:
+                seen_pos.add(key)
+                actionable.append(item)
+        texts.extend(txt)
+        return len(actionable) - before
+
+    if fg and not _ours(fg):
+        pop_left = MAX_POPUP
+        for hwnd in _popup_windows(fg):
+            if pop_left <= 0:
+                break
+            layer = "menu" if _class_name(hwnd) in ("#32768", "ComboBox") else "popover"
+            pop_left -= take(hwnd, pop_left, 0, layer)
+        take(fg, MAX_ACTIONABLE, MAX_TEXT)
+    for hwnd in _taskbar_windows():
+        if hwnd != fg:
+            take(hwnd, MAX_TASKBAR, 0)
+    return actionable, texts
+
+
+def _uia_setup():
+    """Make this process DPI-aware and import the vendored UIA modules."""
     try:
         from .._win32 import ensure_dpi_aware
 
         ensure_dpi_aware()  # UIA rects and the frame share physical screen pixels
     except Exception:
         pass
+    _ensure_vendor()
+    import uiautomation as auto
+    from uiautomation import uiautomation as U
+
+    return auto, U
+
+
+def element_table(frame, space: str = "norm1000"):
+    """This turn's UIA controls as an elements.ElementTable, or None.
+
+    Lines are the same `#N role "name" @x,y` the voice prompt always showed,
+    but each element also carries its frame-pixel rect and enabled flag so the
+    planner can act on an id (`press #N`, `type #N "..."`, `focus #N`) and the
+    local executor can re-read the live control before clicking its centre.
+    Popup menu/popover items come first and are marked with their layer."""
+    if sys.platform != "win32":
+        return None
     try:
-        _ensure_vendor()
+        auto, U = _uia_setup()
+        from ..act.mapping import Mapping
+        from ..commands import quote
+        from ..elements import ElementTable
+
+        mapping = Mapping.for_frame(frame)
+        with auto.UIAutomationInitializerInThread():
+            actionable, texts = _scan(auto, U, mapping, frame, space, quote)
+        els = _table_elements(actionable, texts)
+        if not els:
+            return None
+        seq = int(getattr(frame, "seq", 0) or 0)
+        return ElementTable(f"uia-{seq}", seq, frame.width, frame.height, els)
+    except Exception:
+        return None
+
+
+def element_lines(frame, space: str = "norm1000") -> list[str]:
+    """Prompt lines for popups + foreground window + taskbar/tray controls, or []."""
+    table = element_table(frame, space)
+    if table is None:
+        return []
+    try:
+        return table.lines(space)
+    except Exception:
+        return []
+
+
+class StaleTarget(Exception):
+    """The control behind an element id is gone, disabled or no longer unique."""
+
+
+def resolve_live(element: dict, frame) -> tuple[int, int]:
+    """Re-read UIA now for `element` (an entry from this turn's table) and
+    return its current centre in frame (screenshot) pixels.
+
+    The table's id is only valid for the turn it was shown in, so the control
+    is found again by role and name, preferring the one nearest to where the
+    list showed it. Raises StaleTarget when it is gone, disabled, ambiguous
+    or moved too far to be the same control, so the planner looks again
+    instead of clicking stale coordinates."""
+    if sys.platform != "win32":
+        raise StaleTarget("element lookup needs Windows")
+    try:
+        auto, U = _uia_setup()
         from ..act.mapping import Mapping
         from ..commands import quote
 
-        import uiautomation as auto
-        from uiautomation import uiautomation as U
-
         mapping = Mapping.for_frame(frame)
-        fg = _foreground_window()
-        actionable: list[tuple[str, str, int, int, int]] = []
-        texts: list[tuple[str, int, int]] = []
-        seen_pos: set[tuple[str, str, int, int]] = set()
-        with auto.UIAutomationInitializerInThread():
-            def take(hwnd: int, max_action: int, max_text: int) -> int:
-                before = len(actionable)
-                try:
-                    act, txt = _collect(
-                        auto, U, hwnd, mapping, frame, space, quote, max_action, max_text
-                    )
-                except Exception:
-                    return 0
-                for item in act:
-                    key = (item[0], item[1], item[2], item[3])
-                    if key not in seen_pos:
-                        seen_pos.add(key)
-                        actionable.append(item)
-                texts.extend(txt)
-                return len(actionable) - before
+        want_role = str(element.get("role") or "")
+        want_name = str(element.get("title") or "")
+        ex = float(element.get("x", 0)) + float(element.get("w", 0)) / 2.0
+        ey = float(element.get("y", 0)) + float(element.get("h", 0)) / 2.0
+        found: list[dict] = []
 
+        def scan(hwnd: int, max_action: int, max_text: int) -> None:
+            try:
+                act, txt = _collect(auto, U, hwnd, mapping, frame, "norm1000", quote, max_action, max_text)
+            except Exception:
+                return
+            for a in act:
+                if a["role"] == want_role and a["name"] == want_name:
+                    found.append(a)
+            if want_role == "text":
+                for t in txt:
+                    if t["name"] == want_name:
+                        found.append(
+                            {"role": "text", "name": t["name"], "gx": t["gx"], "gy": t["gy"],
+                             "rect": t["rect"], "enabled": True}
+                        )
+
+        with auto.UIAutomationInitializerInThread():
+            fg = _foreground_window()
             if fg and not _ours(fg):
-                take(fg, MAX_ACTIONABLE, MAX_TEXT)
-                pop_left = MAX_POPUP
                 for hwnd in _popup_windows(fg):
-                    if pop_left <= 0:
-                        break
-                    pop_left -= take(hwnd, pop_left, 0)
+                    scan(hwnd, MAX_POPUP, 0)
+                scan(fg, MAX_ACTIONABLE, MAX_TEXT if want_role == "text" else 0)
             for hwnd in _taskbar_windows():
                 if hwnd != fg:
-                    take(hwnd, MAX_TASKBAR, 0)
-        return _pack(actionable, texts, quote)
-    except Exception:
-        return []
+                    scan(hwnd, MAX_TASKBAR, 0)
+        if not found:
+            raise StaleTarget(f'{want_role} "{want_name}" is no longer on screen')
+
+        def dist(a: dict) -> float:
+            r = a["rect"]
+            return ((r[0] + r[2] / 2.0 - ex) ** 2 + (r[1] + r[3] / 2.0 - ey) ** 2) ** 0.5
+
+        found.sort(key=dist)
+        # The same control can be exposed in more than one UIA tree (e.g.
+        # Edge's bookmark popover shows its menu items both in the owned popup
+        # window and in the main window's tree). Collapse matches whose centres
+        # sit on the same spot before calling it ambiguous.
+        unique: list[dict] = []
+        for a in found:
+            ra = a["rect"]
+            ax = ra[0] + ra[2] / 2.0
+            ay = ra[1] + ra[3] / 2.0
+            if any(
+                abs(ax - (b["rect"][0] + b["rect"][2] / 2.0)) <= 10.0
+                and abs(ay - (b["rect"][1] + b["rect"][3] / 2.0)) <= 10.0
+                for b in unique
+            ):
+                continue
+            unique.append(a)
+        best = unique[0]
+        if len(unique) > 1 and dist(unique[1]) < 12.0:
+            raise StaleTarget(f'{want_role} "{want_name}" now matches more than one control')
+        if dist(best) > max(140.0, 0.12 * float(getattr(frame, "width", 1280) or 1280)):
+            raise StaleTarget(f'{want_role} "{want_name}" moved too far from where the list showed it')
+        if best.get("enabled") is False:
+            raise StaleTarget(f'{want_role} "{want_name}" is disabled now')
+        r = best["rect"]
+        return int(round(r[0] + r[2] / 2.0)), int(round(r[1] + r[3] / 2.0))
+    except StaleTarget:
+        raise
+    except Exception as exc:
+        raise StaleTarget(f"element lookup failed: {exc}")

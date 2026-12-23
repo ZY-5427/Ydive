@@ -66,6 +66,10 @@ VERBS = {
     "ink",
     "copy",
     "clipboard",
+    "window",
+    "web",
+    "shell",
+    "materials",
 } | INK_VERBS
 VERB_ALIASES = {
     "doubleclick": "double",
@@ -81,11 +85,12 @@ VERB_ALIASES = {
     "sleep": "wait",
     "finish": "done",
     "write": "type",
+    "sh": "shell",
 } | draw.DRAW_ALIASES
 # Commands that change the outside world (used by safety and timing).
 # Element commands (internal verbs; the wire line is `press #N`, `type #N "..."`,
 # `focus #N`). They act on an accessibility element by its id in the table.
-ELEMENT_VERBS = {"el_press", "el_type", "el_focus"}
+ELEMENT_VERBS = {"el_press", "el_double", "el_type", "el_focus"}
 MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "open", "copy"} | ELEMENT_VERBS
 POINTER = {"move", "click", "double", "drag", "scroll", "inspect"}
 # Mouse drawing in one turn, enforced by the brain where lines run (not only
@@ -108,8 +113,10 @@ COORD_VERBS = POINTER | {"point_at", "circle", "arrow", "highlight", "copy"}
 # refused in code (brain and client), so a verb added later is refused until
 # it is listed here.
 GUIDE_VERBS = {"say", "done", "note", "task", "wait", "inspect"} | SHOW_VERBS
-STRING_VERBS = {"type", "say", "done", "note", "point", "open", "clipboard"}
+STRING_VERBS = {"type", "say", "done", "note", "point", "open", "clipboard", "window", "shell", "materials"}
+WEB_ACTIONS = {"open", "sync", "click", "fill", "select", "read", "extract", "close"}
 MAX_WAIT_MS = 10_000
+MAX_SHELL_CHARS = 2000  # local patch (v15): one guarded shell/code command line
 MIN_COPY_PX = 8  # copy X Y W H: smaller than this is a slip, not a picture
 MAX_TYPE_CHARS = 2_000
 MAX_POINT_CHARS = 200
@@ -317,10 +324,10 @@ def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str,
         if label is None:
             return bad('point #N takes an optional quoted label: point #N "label"')
         kind = "el_point"
-    elif verb in {"press", "click"}:
+    elif verb in {"press", "click", "double"}:
         if verb_raw in {"rightclick", "right_click"} or tail:
             return bad("press #N takes no options; use coordinates for right or multiple clicks")
-        kind = "el_press"
+        kind = "el_double" if verb == "double" else "el_press"
     elif verb == "focus":
         if tail:
             return bad("focus #N takes no options")
@@ -348,7 +355,8 @@ def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str,
         args["label"] = label or element_name(el)[:MAX_LABEL_CHARS]
         line = f"point #{n}" + (f" {quote(label)}" if label else "")
     elif text is None:
-        line = f"{'focus' if kind == 'el_focus' else 'press'} #{n}"
+        _nm = {"el_focus": "focus", "el_double": "double"}.get(kind, "press")
+        line = f"{_nm} #{n}"
     else:
         args["text"] = text
         line = f"type #{n} {quote(text)}"
@@ -396,7 +404,7 @@ def parse_line(
             return None if verb_word[0].isupper() else bad("ink needs a shape: box, circle, arrow, line, pen, clear...")
         verb, rest = sub_verb, sub.group(2).strip()
 
-    if verb == "focus" or (verb in {"press", "click", "type", "point"} and rest.startswith("#")):
+    if verb == "focus" or (verb in {"press", "click", "double", "type", "point"} and rest.startswith("#")):
         return _element_line(verb, verb_raw, m.group(1), rest, raw, index, elements)
 
     if verb == "point" and re.match(_NUM, rest):
@@ -414,6 +422,25 @@ def parse_line(
 
     if verb in INK_VERBS:
         return draw.parse(verb, verb_word, rest, raw, index, in_bounds, (width, height), elements, Command)
+
+    if verb == "web":
+        # Local patch: browser fast lane via bsk (DOM fill/click/read).
+        wm = re.match(r"([A-Za-z][A-Za-z_-]*)(.*)$", rest, re.S)
+        if not wm:
+            return None if verb_word[0].isupper() else bad(
+                "web needs an action: open/sync/click/fill/select/read/extract/close"
+            )
+        op = wm.group(1).lower()
+        wargs = wm.group(2).strip()
+        if op not in WEB_ACTIONS:
+            return None if verb_word[0].isupper() else bad(
+                f"unknown web action {op!r}; use open/sync/click/fill/select/read/extract/close"
+            )
+        if op in ("open", "click", "fill", "select") and not wargs:
+            return bad(f"web {op} needs an argument")
+        if verb_word[0].isupper():
+            return None
+        return Command("web", {"op": op, "rest": wargs}, raw, index)
 
     if verb in STRING_VERBS:
         quoted = len(rest) >= 2 and rest[0] in "\"'" and rest[-1] == rest[0]
@@ -438,6 +465,15 @@ def parse_line(
         if verb == "clipboard":
             if not (text.strip() and len(text) <= 500 and text.isprintable()):
                 return bad('clipboard needs a csv/tsv/txt file path, e.g. clipboard "data.csv"')
+        if verb == "window":
+            if not (text.strip() and len(text) <= 200 and text.isprintable()):
+                return bad('window needs a window title or app name, e.g. window "微信"')
+        if verb == "shell":
+            if not (text.strip() and len(text) <= MAX_SHELL_CHARS and "\n" not in text and "\r" not in text):
+                return bad(f"shell needs one command line (1-{MAX_SHELL_CHARS} chars, no line breaks)")
+        if verb == "materials":
+            if not (text.strip() and len(text) <= 200 and "\n" not in text and "\r" not in text):
+                return bad('materials needs a file name, e.g. materials "报名信息" (optional page: materials "名" 2)')
         return Command(verb, {"text": text}, raw, index)
 
     tokens = [t for t in re.split(r"[\s,]+", rest) if t]

@@ -23,7 +23,7 @@ from pathlib import Path
 
 MAX_BYTES = 512 * 1024
 MAX_CHARS = 1_000_000
-_SUFFIXES = (".csv", ".tsv", ".tab", ".txt")
+_SUFFIXES = (".csv", ".tsv", ".tab", ".txt", ".md", ".json")
 
 
 def _bases() -> list[Path]:
@@ -73,7 +73,7 @@ def read_table(path: Path) -> tuple[str, int, int, int]:
     if suffix not in _SUFFIXES:
         raise ValueError(
             f"unsupported file type {suffix or '(none)'} for {path.name}; "
-            "use csv, tsv or txt (in Excel use 另存为 CSV first)"
+            "use csv, tsv, txt, md or json (in Excel use 另存为 CSV first)"
         )
     size = path.stat().st_size
     if size <= 0:
@@ -176,3 +176,50 @@ def put_file_on_clipboard(spec: str, dry_run: bool = False) -> str:
         "Next: click the target table's first cell, wait 300, press ctrl+v, wait 800, "
         "then check the screenshot for the pasted values."
     )
+
+
+def get_clipboard_text() -> str | None:
+    """Current clipboard Unicode text, or None when the clipboard holds no text
+    (or cannot be opened). Used by the long-text `type` paste path to put the
+    user's own clipboard text back after Ctrl+V."""
+    if sys.platform != "win32":
+        return None
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalUnlock.restype = wintypes.BOOL
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.GetClipboardData.argtypes = [wintypes.UINT]
+    user32.GetClipboardData.restype = ctypes.c_void_p
+    user32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
+    user32.IsClipboardFormatAvailable.restype = wintypes.BOOL
+    user32.CloseClipboard.restype = wintypes.BOOL
+    CF_UNICODETEXT = 13
+    opened = False
+    for _ in range(10):
+        if user32.OpenClipboard(None):
+            opened = True
+            break
+        time.sleep(0.05)
+    if not opened:
+        return None
+    try:
+        if not user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
+            return None
+        h = user32.GetClipboardData(CF_UNICODETEXT)
+        if not h:
+            return None
+        ptr = kernel32.GlobalLock(h)
+        if not ptr:
+            return None
+        try:
+            return ctypes.wstring_at(ptr)
+        finally:
+            kernel32.GlobalUnlock(h)
+    except Exception:
+        return None
+    finally:
+        user32.CloseClipboard()

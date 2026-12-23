@@ -18,6 +18,7 @@ import io
 import json
 import os
 import queue
+import select
 import socket
 import ssl
 import struct
@@ -60,6 +61,7 @@ class WS:
             self.sock = raw
         self.sock.settimeout(timeout)
         self.buf = bytearray()
+        self._frag = bytearray()
         key = base64.b64encode(os.urandom(16)).decode("ascii")
         host_hdr = host if port == 443 else f"{host}:{port}"
         req = [
@@ -154,56 +156,75 @@ class WS:
                 return fragments.decode("utf-8", "replace")
 
     def try_recv_text(self, timeout: float = 0.02) -> "str | None":
-        """Return one text message, or None when none arrived within timeout
-        (the timeout applies only while waiting for the first bytes of a frame)."""
-        if not self.buf:
-            self.sock.settimeout(timeout)
+        """Return one text message, or None when none arrived within `timeout`.
+        The bound covers the whole call (including partial frames and ping
+        handling) and buffered bytes survive for the next call, so a server
+        ping can never stall the caller's audio upload."""
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            while len(self.buf) >= 2:
+                b0, b1 = self.buf[0], self.buf[1]
+                fin = b0 & 0x80
+                opcode = b0 & 0x0F
+                masked = b1 & 0x80
+                n = b1 & 0x7F
+                pos = 2
+                if n == 126:
+                    if len(self.buf) < 4:
+                        break
+                    n = struct.unpack(">H", self.buf[2:4])[0]
+                    pos = 4
+                elif n == 127:
+                    if len(self.buf) < 10:
+                        break
+                    n = struct.unpack(">Q", self.buf[2:10])[0]
+                    pos = 10
+                if masked:
+                    pos += 4
+                total = pos + n
+                if len(self.buf) < total:
+                    break
+                payload = bytes(self.buf[pos:total])
+                del self.buf[:total]
+                if opcode == 0x9:  # ping -> pong, keep waiting (bounded)
+                    self.send_frame(0xA, payload)
+                    continue
+                if opcode == 0xA:
+                    continue
+                if opcode == 0x8:
+                    raise ConnectionError("websocket closed by server")
+                if opcode in (0x1, 0x2):
+                    self._frag = bytearray(payload)
+                elif opcode == 0x0:
+                    self._frag.extend(payload)
+                else:
+                    continue
+                if fin and self._frag:
+                    text = self._frag.decode("utf-8", "replace")
+                    self._frag = bytearray()
+                    return text
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            pending = 0
+            try:
+                pending = self.sock.pending() if hasattr(self.sock, "pending") else 0
+            except Exception:
+                pending = 0
+            if not pending:
+                try:
+                    r, _, _ = select.select([self.sock], [], [], remaining)
+                except (OSError, ValueError):
+                    return None
+                if not r:
+                    return None
             try:
                 chunk = self.sock.recv(65536)
-            except (socket.timeout, TimeoutError, ssl.SSLWantReadError):
+            except (socket.timeout, TimeoutError, ssl.SSLWantReadError, BlockingIOError):
                 return None
             if not chunk:
                 raise ConnectionError("websocket closed")
             self.buf.extend(chunk)
-        self.sock.settimeout(WS_TIMEOUT)
-        fragments = bytearray()
-        while True:
-            while len(self.buf) < 2:
-                self._fill()
-            b0, b1 = self.buf[0], self.buf[1]
-            fin = b0 & 0x80
-            opcode = b0 & 0x0F
-            masked = b1 & 0x80
-            n = b1 & 0x7F
-            pos = 2
-            if n == 126:
-                while len(self.buf) < 4:
-                    self._fill()
-                n = struct.unpack(">H", self.buf[2:4])[0]
-                pos = 4
-            elif n == 127:
-                while len(self.buf) < 10:
-                    self._fill()
-                n = struct.unpack(">Q", self.buf[2:10])[0]
-                pos = 10
-            if masked:
-                pos += 4
-            total = pos + n
-            while len(self.buf) < total:
-                self._fill()
-            payload = bytes(self.buf[pos:total])
-            del self.buf[:total]
-            if opcode == 0x9:
-                self.send_frame(0xA, payload)
-                continue
-            if opcode == 0xA:
-                continue
-            if opcode == 0x8:
-                raise ConnectionError("websocket closed by server")
-            if opcode in (0x1, 0x2, 0x0):
-                fragments.extend(payload)
-                if fin:
-                    return fragments.decode("utf-8", "replace")
 
     def _fill(self) -> None:
         chunk = self.sock.recv(65536)
@@ -395,7 +416,7 @@ class VolcStream:
                     chunk = bytes(self._pcm[:3200])
                     del self._pcm[:3200]
                     self._send_chunk(ws, chunk)
-                raw = ws.try_recv_text(0.02)
+                raw = ws.try_recv_text(0.01)
                 if raw is None:
                     continue
                 ev = json.loads(raw)

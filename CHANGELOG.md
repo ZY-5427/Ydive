@@ -1,5 +1,62 @@
 # Changelog
 
+## v19 (2026-12-23)
+
+- **Hands-free continuous listening (V17)**:
+  - Double-tap Right Ctrl wakes continuous listening (no hold-to-talk needed);
+    single tap pauses/resumes, double-tap again cancels & closes the capsule.
+  - Fixed Volcengine streaming ASR stall (`volc_asr.py`): total `try_recv_text`
+    timeout, non-blocking ping/pong handling, and cross-call frame buffer so
+    WebSocket ping frames no longer trigger a ~23 s `audio_input_timeout`.
+- **Adaptive planning speed (V18)**:
+  - Thinking toggle now means adaptive effort: ON = `off` for simple commands /
+    `medium` for complex ones (auto one-shot `medium` retry if an `off` turn fails);
+    OFF = always `off`.
+  - Faster settle (`app_response_timeout_s` 0.6 s default), capped UIA prompt
+    size, extra local instant commands, auto app hotwords, duplicate/short-noise
+    filters, and a same-click-no-screen-change guard.
+- **Voiceprint lock / speaker verification (optional, local & non-blocking)**:
+  - `scripts/speaker_lock.py` runs CAM++ (`campplus_zh_cn.onnx`, 192-d embeddings)
+    locally on CPU via `sherpa-onnx`. Audio never leaves the machine and raw audio
+    is never saved (only embedding vectors in `~/.freefall/speaker_profile.json`).
+  - Settings panel adds page 5 「声纹锁」: toggle, 3 sensitivity presets
+    (loose 0.32 / standard 0.38 / strict 0.46), and a 15-second enrollment button.
+  - **Fail-open & never-hang**: HUD never switches to a "verifying voice" state;
+    checks run on isolated threads with a hard **0.85 s timeout** — timeout or any
+    error passes the command through as the owner.
+  - While enabled, strangers' speech does not interrupt a running task (speech is
+    pre-checked before pausing the task), and unverified early-scroll/clause
+    shortcuts are disabled. Physical Ctrl taps always work.
+  - Voiceprint files and model binaries are git-ignored; missing model weights
+    auto-download on first use.
+- **Cursor visibility, trajectories & fine mouse nudges**:
+  - Planner screenshots get a cyan crosshair ring drawn at the live cursor
+    position (`brain/loop.py::_frame_with_cursor_badge`, copy only), plus prompt
+    guidance to compute offsets from the crosshair.
+  - Mouse moves glide smoothly (`act/windows.py` interpolation) and left/right
+    clicks show a brief expanding ring overlay excluded from capture
+    (`SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`).
+  - Local zero-model mouse nudges: 「往右移一点 / 往左移80 / 往上一点」
+    (`parse_mouse_nudge`, 10–800 px) and 「点一下 / 点击这里」 execute immediately
+    (~0.1 s) without waiting on the planner or voiceprint, yielding any running
+    task. Pure filler sounds (「嗯嗯嗯 / 啊 / 哦」) are ignored.
+- **Single-gesture open / `double #N` & 「退下吧」 dismissal**:
+  - New `double #N` element double-click (live centre lookup, 80 ms click gap) and
+    prompt rules forbidding single-click-then-click-again when opening folders,
+    drives or apps.
+  - Saying 「退下吧 / 你退下吧 / 你可以退下了 / 退出语音助手」 locally cancels the
+    active task and closes the voice capsule immediately (does not close other
+    windows or misfire on 「退出全屏」).
+- **Stability root-cause fixes**:
+  - `release_inputs()` no longer sends unconditional `MOUSEEVENTF_RIGHTUP` on task
+    stop (which caused Windows to pop a context menu under the cursor after every
+    stop/voice-interrupt); it now releases only keys/buttons that are actually down.
+  - The daemon `worker` loop is wrapped in a per-iteration exception guard with
+    traceback logging so a malformed event can never kill the thread that handles
+    Ctrl taps and Cancel clicks.
+  - Close latch suppresses late stream/UI callbacks from resurrecting the capsule
+    after cancel; Ctrl double-tap overrides an open settings panel; selftest updated.
+
 ## v10 (2026-12-22)
 
 - UIA element list now also collects visible popup windows of the foreground
