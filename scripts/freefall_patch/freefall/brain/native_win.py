@@ -210,8 +210,8 @@ def focus_window(name: str, dry_run: bool = False) -> str:
     if _user32.GetForegroundWindow() != hwnd:
         # The foreground lock can refuse a background process; a synthetic Alt
         # key tap is the standard one-off unlock.
-        _user32.keybd_event(0x12, 0, 0, 0)
-        _user32.keybd_event(0x12, 0, 0x0002, 0)
+        _user32.keybd_event(0xA4, 0x38, 0, 0)
+        _user32.keybd_event(0xA4, 0x38, 0x0002, 0)
         _user32.SetForegroundWindow(hwnd)
         time.sleep(0.1)
     return f"focused window {label}"
@@ -364,3 +364,92 @@ def close_window(name: str = "", dry_run: bool = False) -> str:
     _user32.PostMessageW(wintypes.HWND(hwnd), WM_CLOSE, 0, 0)
     time.sleep(0.15)
     return f"Sent close command to window {label}."
+
+
+SW_MAXIMIZE = 3
+SW_RESTORE = 9
+
+
+def maximize_window(name: str = "", dry_run: bool = False) -> str:
+    """Maximize a window directly via ShowWindow(SW_MAXIMIZE). 1 ms, no Win+Up
+    (never triggers Windows 11 Snap split-screen), no F11, resolution-independent."""
+    if sys.platform != "win32":
+        raise RuntimeError("maximize is only implemented on Windows")
+    q = (name or "").strip().lower()
+    if q in ("", "current", "当前窗口", "当前", "这个窗口", "浏览器", "browser"):
+        hwnd = int(_user32.GetForegroundWindow() or 0)
+        cls = _class_name(hwnd)
+        title = _title(hwnd)
+        exe = _exe_stem(_pid_of(hwnd)).lower()
+        if q in ("浏览器", "browser"):
+            # Prefer an existing browser window
+            for b in ("edge", "msedge", "chrome", "浏览器", "firefox"):
+                found_b = _find_window(b)
+                if found_b is not None:
+                    hwnd, title, exe = found_b["hwnd"], found_b["title"], found_b["exe"]
+                    break
+        elif not hwnd or cls in _SKIP_CLASSES:
+            raise ValueError("前台没有可最大化的窗口，请说明窗口名，如 maximize \"Edge\"")
+        found = {"hwnd": hwnd, "title": title, "exe": exe}
+    else:
+        found = _find_window(q)
+        if found is None:
+            raise ValueError(f'no visible window matching "{name}" to maximize')
+    hwnd = found["hwnd"]
+    label = f'"{found["title"]}"'
+    if dry_run:
+        return f"dry run: would maximize {label}"
+    if not _user32.IsWindow(hwnd):
+        return f"Window {label} is already closed."
+    if _user32.IsIconic(hwnd):
+        _user32.ShowWindow(hwnd, SW_RESTORE)
+    _user32.ShowWindow(hwnd, SW_MAXIMIZE)
+    # Bring to front cleanly without relying on keyboard shortcuts
+    try:
+        focus_window(name or found["title"][:20], dry_run=False)
+    except Exception:
+        pass
+    time.sleep(0.12)
+    import ctypes
+    from ctypes import wintypes
+    class _WP(ctypes.Structure):
+        _fields_ = [("flags", wintypes.UINT), ("showCmd", wintypes.UINT)]
+    # Verify via IsZoomed
+    zoomed = bool(_user32.IsZoomed(hwnd))
+    return f'Maximized window {label} (IsZoomed={zoomed}). Full-size window, NOT F11 browser fullscreen.'
+
+
+def restore_window(name: str = "", dry_run: bool = False) -> str:
+    """Restore a maximized/minimized window to its normal size via ShowWindow(SW_RESTORE)."""
+    if sys.platform != "win32":
+        raise RuntimeError("restore is only implemented on Windows")
+    q = (name or "").strip().lower()
+    if q in ("", "current", "当前窗口", "当前", "这个窗口"):
+        hwnd = int(_user32.GetForegroundWindow() or 0)
+        title = _title(hwnd)
+        exe = _exe_stem(_pid_of(hwnd)).lower()
+        found = {"hwnd": hwnd, "title": title, "exe": exe}
+    else:
+        found = _find_window(q)
+        if found is None:
+            raise ValueError(f'no visible window matching "{name}" to restore')
+    hwnd = found["hwnd"]
+    label = f'"{found["title"]}"'
+    if dry_run:
+        return f"dry run: would restore {label}"
+    _user32.ShowWindow(hwnd, SW_RESTORE)
+    time.sleep(0.12)
+    return f"Restored window {label} to normal window size."
+
+
+def fullscreen_browser(dry_run: bool = False) -> str:
+    """Toggle F11 immersive fullscreen ONCE for the frontmost browser window.
+    Only used when user explicitly asks for F11 / hiding address bar / immersive fullscreen."""
+    if dry_run:
+        return "dry run: would press f11 once"
+    # Use SendInput with proper scan code for F11 (0x7A)
+    from ..act.windows import INPUT, _key_input
+    arr = (INPUT * 2)(_key_input(vk=0x7A, scan=0x57, flags=0), _key_input(vk=0x7A, scan=0x57, flags=2))
+    _user32.SendInput(2, arr, ctypes.sizeof(INPUT))
+    time.sleep(0.25)
+    return "Pressed F11 ONCE for browser immersive fullscreen (press again exits)."

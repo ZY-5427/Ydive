@@ -68,6 +68,9 @@ VERBS = {
     "clipboard",
     "window",
     "close",
+    "fullscreen",
+    "restore",
+    "maximize",
     "web",
     "shell",
     "materials",
@@ -92,7 +95,7 @@ VERB_ALIASES = {
 # Element commands (internal verbs; the wire line is `press #N`, `type #N "..."`,
 # `focus #N`). They act on an accessibility element by its id in the table.
 ELEMENT_VERBS = {"el_press", "el_double", "el_type", "el_focus"}
-MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "open", "close", "copy"} | ELEMENT_VERBS
+MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "open", "close", "maximize", "restore", "fullscreen", "copy"} | ELEMENT_VERBS
 POINTER = {"move", "click", "double", "drag", "scroll", "inspect"}
 # Mouse drawing in one turn, enforced by the brain where lines run (not only
 # said in the prompt): at most this many strokes (a `drag` line, or a `hold
@@ -114,7 +117,7 @@ COORD_VERBS = POINTER | {"point_at", "circle", "arrow", "highlight", "copy"}
 # refused in code (brain and client), so a verb added later is refused until
 # it is listed here.
 GUIDE_VERBS = {"say", "done", "note", "task", "wait", "inspect"} | SHOW_VERBS
-STRING_VERBS = {"type", "say", "done", "note", "point", "open", "close", "clipboard", "window", "shell", "materials"}
+STRING_VERBS = {"type", "say", "done", "note", "point", "open", "close", "maximize", "restore", "clipboard", "window", "shell", "materials"}
 WEB_ACTIONS = {"open", "sync", "click", "fill", "select", "read", "extract", "close"}
 MAX_WAIT_MS = 10_000
 MAX_SHELL_CHARS = 2000  # local patch (v15): one guarded shell/code command line
@@ -443,15 +446,17 @@ def parse_line(
             return None
         return Command("web", {"op": op, "rest": wargs}, raw, index)
 
-    if verb == "close":
-        rest_c = rest.strip()
-        if rest_c and len(rest_c) >= 2 and rest_c[0] in "\"'「" and rest_c[-1] in "\"'」":
-            val = _unquote(rest_c)
+    if verb in ("maximize", "restore"):
+        raw_t = rest.strip()
+        if raw_t and len(raw_t) >= 2 and raw_t[0] in ("\"", "'", "「"):
+            val = _unquote(raw_t)
         else:
-            val = rest_c or "current"
+            val = raw_t or "current"
         if len(val) > 120 or "\n" in val:
-            return bad("close needs a short window/app name")
-        return Command("close", {"text": val}, f"close {quote(val)}", index, source=raw)
+            return bad(f"{verb} needs a short window name")
+        return Command(verb, {"text": val}, f"{verb} {quote(val)}", index, source=raw)
+    if verb == "fullscreen":
+        return Command("fullscreen", {}, "fullscreen", index, source=raw)
 
     if verb in STRING_VERBS:
         quoted = len(rest) >= 2 and rest[0] in "\"'" and rest[-1] == rest[0]

@@ -5279,7 +5279,7 @@ class VoiceDaemon:
                 del self._stuck_since[vk]
         for vk in down:
             since = self._stuck_since.setdefault(vk, now)
-            limit = 15.0 if vk in MOUSE_BUTTON_VKS else 30.0
+            limit = 10.0 if vk in MOUSE_BUTTON_VKS else 5.0
             if now - since < limit:
                 continue
             log(f"stuck-guard: 0x{vk:02X} held down {now - since:.0f}s with no task running -> releasing")
@@ -5293,6 +5293,9 @@ class VoiceDaemon:
                     u.mouse_event(MOUSEEVENTF_MIDDLEUP, 0, 0, 0, 0)
                 else:
                     u.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
+                    if vk == 0x12:
+                        u.keybd_event(0xA4, 0x38, KEYEVENTF_KEYUP, 0)
+                        u.keybd_event(0xA5, 0x38, KEYEVENTF_KEYUP | 0x0001, 0)
             except Exception:
                 pass
             self._stuck_since.pop(vk, None)

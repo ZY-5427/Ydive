@@ -2,6 +2,15 @@
 
 ## v19 (2026-12-23)
 
+- **Instant native window maximize & anti-Snap / F11 guards**:
+  - New `maximize "window"` / `restore "window"` / `fullscreen` fast commands use Win32
+    `ShowWindow` in milliseconds (no keyboard needed, no Windows 11 Snap half-screen
+    cycling caused by repeated Win+Up, no F11 immersive fullscreen confusion).
+  - Local hard guards rewrite `press win+up` to `maximize "current"` and block F11
+    presses repeated within 20 s, with prompt & example memory rules updated.
+  - Fixed sticky Alt key (30 s lockup) after foreground-switch unlock by using proper
+    LAlt scan codes and tightening modifier auto-release timeout to 5 s.
+
 - **Dual dialog modes (Settings -> first card "对话模式")**:
   - Mode 1 (default): **double-tap Right Ctrl wake continuous listening** — single tap pauses/resumes, double-tap closes (or say "退下吧").
   - Mode 2: **classic hold-to-talk** — press and hold Right Ctrl to talk, release to transcribe & run (never listens when not pressed); holding Ctrl during a running task pauses the task immediately for voice interruption/steering; a quick tap (<0.35 s) pauses/resumes and a double-tap closes. Accidental tiny recordings from taps/double-taps are silently discarded without a "too short" beep.

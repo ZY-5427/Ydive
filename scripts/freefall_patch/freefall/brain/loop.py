@@ -117,7 +117,7 @@ def moves_focus(cmd: Command) -> bool:
     """A line after which keyboard focus may be somewhere else: the client's
     last focus report no longer counts until a newer one arrives."""
     v, a = cmd.verb, cmd.args
-    if v in ("el_focus", "el_type", "el_press", "el_double", "click", "double", "drag", "open", "close", "type"):
+    if v in ("el_focus", "el_type", "el_press", "el_double", "click", "double", "drag", "open", "close", "maximize", "restore", "fullscreen", "type"):
         return True
     if v in ("hold", "release"):
         # Any key but a lone modifier: arrows, Escape, letters with a held
@@ -151,7 +151,7 @@ def keeps_app(
         return "x" not in a or isinstance(hit, dict)
     if v in ("wait", "say", "note", "point", "inspect", "type"):
         return True
-    if v in ("click", "double", "el_focus", "el_type", "el_press", "el_double", "close"):
+    if v in ("click", "double", "el_focus", "el_type", "el_press", "el_double", "close", "maximize", "restore", "fullscreen"):
         el = a.get("element") if v.startswith("el_") else hit
         return clicks_keep_app and isinstance(el, dict) and el.get("role") in TEXT_ROLES
     if v == "press":
@@ -1419,6 +1419,37 @@ class Brain:
                 assessment.cancel()
             return
         self._turn_verbs.add(cmd.verb)
+        # Windows 11 safety: `win+up` cycles Snap layouts instead of pure maximize.
+        # Rewrite it into native ShowWindow(SW_MAXIMIZE) so windows never snap to half-screen.
+        if cmd.verb == "press" and sys.platform == "win32":
+            keys_l = [k.lower() for k in (cmd.args.get("keys") or ())]
+            if keys_l == ["cmd", "up"] or keys_l == ["win", "up"]:
+                cmd = Command("maximize", {"text": "current"}, 'maximize "current"', cmd.index, source=cmd.as_written)
+                timing.extra["rewritten_from"] = "win+up"
+                # Fast-action path below handles it cleanly
+                if assessment is not None:
+                    assessment.cancel()
+                from .native_win import maximize_window
+                self._fast_action(cmd, timing, lambda: maximize_window("current", dry_run=bool(self.cfg.dry_run)))
+                return
+            if keys_l == ["f11"]:
+                # Block F11 spam: at most once per 20 s in this run; redirect casual "最大化" away from F11.
+                now_m = time.monotonic()
+                if now_m - getattr(self, "_last_f11_t", 0.0) < 20.0:
+                    self._not_run(cmd)
+                    if assessment is not None:
+                        assessment.cancel()
+                    await self.gate.finalize(cmd, Verdict("deny", "F11 repeat blocked"))
+                    timing.dispatched_t = self.clock.now()
+                    timing.extra["verdict"] = "deny"
+                    msg = "Blocked repeated F11 (it toggles immersive fullscreen back and forth). If the task is window maximize, run maximize 'current' instead; if exiting fullscreen, use Escape."
+                    self.feedback.append(msg)
+                    self.confirmed.append(f"press f11 (blocked: repeat F11)")
+                    self.print("  SKIPPED press f11: repeat F11 blocked within 20s")
+                    self._log("f11_blocked", line=cmd.as_written)
+                    self._finish_timing(timing)
+                    return
+                self._last_f11_t = now_m
         if self.refuses(cmd):
             self._refuse(cmd, timing, assessment)
             return
@@ -1529,6 +1560,18 @@ class Brain:
             if assessment is not None:
                 assessment.cancel()
             self._materials(cmd, timing)
+            return
+        if cmd.verb in ("maximize", "restore", "fullscreen") and sys.platform == "win32":
+            if assessment is not None:
+                assessment.cancel()
+            from .native_win import maximize_window, restore_window, fullscreen_browser
+            if cmd.verb == "maximize":
+                fn = lambda: maximize_window(cmd.args["text"], dry_run=bool(self.cfg.dry_run))
+            elif cmd.verb == "restore":
+                fn = lambda: restore_window(cmd.args["text"], dry_run=bool(self.cfg.dry_run))
+            else:
+                fn = lambda: fullscreen_browser(dry_run=bool(self.cfg.dry_run))
+            self._fast_action(cmd, timing, fn)
             return
         if cmd.verb == "close" and sys.platform == "win32":
             # Local patch: close a window with WM_CLOSE (same as top-right X, no shortcut block)
@@ -2088,7 +2131,7 @@ class Brain:
         """v18 fixed: shared settle/watcher timeout by action type."""
         wait_s = self.cfg.app_response_timeout_s
         if cmd is not None:
-            if cmd.verb in ("open", "window", "close", "web"):
+            if cmd.verb in ("open", "window", "close", "maximize", "restore", "fullscreen", "web"):
                 wait_s = max(wait_s, 1.2)
             elif cmd.verb in ("press", "el_press", "el_double"):
                 wait_s = max(wait_s, 0.9)
