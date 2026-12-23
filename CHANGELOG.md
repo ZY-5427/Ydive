@@ -2,6 +2,22 @@
 
 ## v19 (2026-12-23)
 
+- **Wake-word gating on hands-free continuous dialog (`小艺` by default, customizable)**:
+  - Two dialog modes only in Settings -> 对话模式: ① Continuous hands-free (requires wake word at
+    the start of each command; executes after a 1.5 s pause); ② Classic hold-to-talk.
+  - Speech without the wake word is completely ignored (never shown on HUD, never sent to the
+    planner, never triggers early actions, and never pauses a running task via energy/partial barge-in).
+  - Saying `小艺，退下吧` closes voice mode, while `小艺，帮我退出去` runs normal window close logic.
+    Bare wake word grants a one-shot 6 s follow-up window. Double-tap RCtrl still force-closes anytime.
+  - Custom wake word via `~/.freefall/dialog_mode.json` (`"wake_word"`, hot-reloaded, git-ignored).
+  - Robust mic wake: stale recorder handles released before wake + 3 s watchdog on `Recorder.start()`.
+- **Visual self-judgment built into core prompt & clean default memory template**:
+  - Core `prompt.py` now instructs the planner on every turn to verify what is ACTUALLY on the screen
+    (foreground app, taskbar visibility under fullscreen apps, real icon positions) and prefer `open` /
+    `window` / Start-menu over blindly clicking remembered positions.
+  - `config/voice_memory.example.md` reset to a clean commented template (no personal habits bundled);
+    core reasoning works out of the box with zero personal rules. Installer never overwrites user memory.
+
 - **Instant native window maximize & anti-Snap / F11 guards**:
   - New `maximize "window"` / `restore "window"` / `fullscreen` fast commands use Win32
     `ShowWindow` in milliseconds (no keyboard needed, no Windows 11 Snap half-screen

@@ -315,23 +315,56 @@ DIALOG_MODE_FILE = pathlib.Path.home() / ".freefall" / "dialog_mode.json"
 
 
 def load_dialog_mode() -> str:
-    """'handsfree' (double-tap wake continuous) or 'ptt' (classic hold-to-talk)."""
+    """'handsfree' (double-tap wake continuous), 'ptt' (hold-to-talk) or 'xiaoyi' (wake-word gated)."""
     try:
         d = json.loads(DIALOG_MODE_FILE.read_text(encoding="utf-8"))
         m = str(d.get("mode", "handsfree"))
-        return m if m in ("handsfree", "ptt") else "handsfree"
+        return "handsfree" if m in ("handsfree", "xiaoyi") else "ptt"
     except Exception:
         return "handsfree"
 
 
 def save_dialog_mode(mode: str) -> str:
-    mode = "ptt" if mode == "ptt" else "handsfree"
+    mode = "handsfree" if mode in ("handsfree", "xiaoyi") else "ptt"
     try:
+        d = {}
+        if DIALOG_MODE_FILE.exists():
+            d = json.loads(DIALOG_MODE_FILE.read_text(encoding="utf-8"))
+        if not isinstance(d, dict):
+            d = {}
+        d["mode"] = mode
         DIALOG_MODE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        DIALOG_MODE_FILE.write_text(json.dumps({"mode": mode}), encoding="utf-8")
+        DIALOG_MODE_FILE.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
     except Exception:
         pass
     return mode
+
+
+WAKE_WORD_SILENCE_MS = 1500  # wake-word mode endpoint pause: pause >1.5s -> execute
+
+
+def load_wake_word() -> str:
+    """Configurable wake word stored in ~/.freefall/dialog_mode.json ("wake_word": "小艺").
+    Users (or their Agent) can change it to e.g. "小爱" without editing code."""
+    try:
+        d = json.loads(DIALOG_MODE_FILE.read_text(encoding="utf-8"))
+        w = str(d.get("wake_word", "小艺")).strip().strip("，。,.!！")
+        if 1 <= len(w) <= 8:
+            return w
+    except Exception:
+        pass
+    return "小艺"
+
+
+def _wake_variants(wake_word: str) -> list[str]:
+    w = wake_word.strip()
+    out = [w]
+    # Common ASR homophones for 小艺 so recognition slips still wake correctly
+    if w == "小艺":
+        for hom in ("小易", "小依", "小一", "小亿", "小忆", "小宜", "笑艺", "小毅", "小义"):
+            if hom not in out:
+                out.append(hom)
+    return out
 
 
 def load_hud_minimized() -> bool:
@@ -494,6 +527,7 @@ class Capsule:
         self.spk_state = None          # () -> dict
         self._mode = [0]
         self.dialog_mode = [load_dialog_mode()]
+        self.dialog_wake_word = load_wake_word()
         self._mini = [load_hud_minimized()]  # v16: mini pill state, persisted in hud_state.json
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -625,8 +659,8 @@ class Capsule:
         OPT4_BOX = (18, 240, 422, 282)
         OPT5_BOX = (18, 287, 422, 329)
         SET_CLOSE_BOX = (330, 350, 422, 384)
-        DLG_OPT1_BOX = (18, 56, 422, 186)
-        DLG_OPT2_BOX = (18, 194, 422, 326)
+        DLG_OPT1_BOX = (18, 56, 422, 200)
+        DLG_OPT2_BOX = (18, 208, 422, 330)
         DLG_BACK_BOX = (20, 344, 140, 376)
         DLG_CLOSE_BOX = (290, 344, 422, 376)
         SPK_TOGGLE_BOX = (18, 58, 422, 108)
@@ -1097,7 +1131,9 @@ class Capsule:
                     chosen = "ptt"
                 if chosen is not None:
                     self.dialog_mode[0] = save_dialog_mode(chosen)
-                    self._toast = "已切换：" + ("按住说话" if chosen == "ptt" else "连续对话")
+                    self.dialog_wake_word = load_wake_word()
+                    label = {"ptt": "按住说话", "handsfree": f"连续对话（叫「{self.dialog_wake_word}」）"}[chosen]
+                    self._toast = "已切换：" + label
                     draw()
                     return
                 if _hit(DLG_BACK_BOX, px, py):
@@ -1275,7 +1311,8 @@ class Capsule:
                 over = _hit(add_b, px, py) or _hit(open_b, px, py) or _hit(back_b, px, py)
             elif m == 13:
                 over = (_hit(DLG_OPT1_BOX, px, py) or _hit(DLG_OPT2_BOX, px, py)
-                        or _hit(DLG_BACK_BOX, px, py) or _hit(DLG_CLOSE_BOX, px, py))
+ or _hit(DLG_BACK_BOX, px, py)
+                        or _hit(DLG_CLOSE_BOX, px, py))
             elif m == 5:
                 over = (_hit(SPK_TOGGLE_BOX, px, py) or _hit(SPK_LEVEL_BOX, px, py)
                         or _hit(SPK_ENROLL_BOX, px, py) or _hit(SPK_BACK_BOX, px, py)
@@ -1720,7 +1757,8 @@ class Capsule:
                 cv.create_text(20, 26, text="设置", anchor="w", fill=self.TEXT, font=f_title)
                 cv.create_line(18, 48, self.W - 18, 48, fill=self.SEP)
                 dlg_now = self.dialog_mode[0]
-                dlg_sub = "当前：双击唤醒连续对话（单击暂停/继续）" if dlg_now == "handsfree" else "当前：按住 Ctrl 说话，松手即识别"
+                dlg_sub = (f"当前：双击唤醒连续对话 · 说「{self.dialog_wake_word} + 指令」才执行"
+                           if dlg_now == "handsfree" else "当前：按住 Ctrl 说话，松手即识别")
                 for box, title, sub in ((OPT0_BOX, "对话模式", dlg_sub),
                                         (OPT1_BOX, "语音特化", "常用名字 / 词组，识别时优先考虑"),
                                         (OPT2_BOX, "操作记忆", "长期指令，保存追加到底层记忆"),
@@ -1747,36 +1785,40 @@ class Capsule:
                 return
             if m == 13:
                 cur = self.dialog_mode[0]
+                wword = getattr(self, "dialog_wake_word", "小艺")
                 cv.create_text(20, 26, text="对话模式设置", anchor="w", fill=self.TEXT, font=f_title)
                 cv.create_line(18, 46, self.W - 18, 46, fill=self.SEP)
                 for box, key, title, lines_txt in (
-                    (DLG_OPT1_BOX, "handsfree", "双击唤醒 · 连续对话", [
-                        "双击右 Ctrl 自动开始连续倾听，松手也能一直听。",
-                        "单击右 Ctrl：暂停 / 继续任务或倾听。",
-                        "双击右 Ctrl：取消并关闭悬浮窗（也可说「退下吧」）。",
-                        "适合多轮连续对话、边看边改。",
+                    (DLG_OPT1_BOX, "handsfree", f"双击唤醒 · 叫「{wword}」连续对话", [
+                        f"• 双击右 Ctrl 开启免提，每次指令开头必须说「{wword}」。",
+                        f"• 例：「{wword}帮我打开B站并搜索三体」，停顿超 1.5 秒执行。",
+                        f"• 不带「{wword}」的话一律不响应，也不会打断当前任务。",
+                        "• 单击右 Ctrl 暂停/继续；双击右 Ctrl 关闭。",
+                        f"• 唤醒词可在 dialog_mode.json 中改（交给 Agent 改）。",
                     ]),
                     (DLG_OPT2_BOX, "ptt", "按住说话 · 旧版经典模式", [
-                        "按住右 Ctrl 说话，松开自动识别并执行；不按绝不听。",
-                        "任务运行中按住说话会【暂停当前任务】，说新指令插话。",
-                        "想再发指令需再次按住说话；轻点一下 Ctrl = 暂停/继续。",
-                        "双击右 Ctrl：立即取消并关闭悬浮窗。",
+                        "• 按住右 Ctrl 才收音，松手执行；不按绝不听。",
+                        "• 按下会立即暂停正在跑的任务并听你的新指令。",
+                        "• 轻点一下右 Ctrl 暂停/继续；双击右 Ctrl 关闭。",
                     ]),
                 ):
                     sel = (cur == key)
                     cv.create_polygon(_round_rect_box_pts(box, 14.0), smooth=False,
                                       fill="#1B2C40" if sel else "#2C2C2E",
                                       outline="#0A84FF" if sel else self.EDGE)
-                    rx, ry = box[0] + 22, box[1] + 22
+                    rx, ry = box[0] + 22, box[1] + 21
                     cv.create_oval(rx - 7, ry - 7, rx + 7, ry + 7, outline="#0A84FF" if sel else self.TRACK, width=2)
                     if sel:
                         cv.create_oval(rx - 4, ry - 4, rx + 4, ry + 4, fill="#0A84FF", outline="")
-                    cv.create_text(box[0] + 38, box[1] + 22, text=title, anchor="w", fill=self.TEXT, font=f_title)
+                    cv.create_text(box[0] + 38, box[1] + 21, text=title, anchor="w", fill=self.TEXT, font=f_title)
                     if sel:
-                        cv.create_text(box[2] - 18, box[1] + 22, text="当前使用", anchor="e", fill="#4DA3FF", font=f_body)
+                        cv.create_text(box[2] - 18, box[1] + 21, text="当前使用", anchor="e", fill="#4DA3FF", font=f_body)
+                    y_start = box[1] + 48
+                    step_y = 20 if key == "handsfree" else 23
                     for li, ltxt in enumerate(lines_txt):
-                        cv.create_text(box[0] + 22, box[1] + 48 + li * 20, text=ltxt, anchor="w",
-                                       fill="#C8D8EE" if sel else self.DIM, font=f_body)
+                        sz_font = f_body
+                        cv.create_text(box[0] + 22, y_start + li * step_y, text=ellipsize(ltxt, f_body, 368),
+                                       anchor="w", fill="#C8D8EE" if sel else self.DIM, font=sz_font)
                 if self._toast:
                     cv.create_text(152, 360, text=ellipsize(self._toast, f_body, 126), anchor="w",
                                    fill="#30D158", font=f_body)
@@ -3666,8 +3708,55 @@ class VoiceDaemon:
         self.spk_enroll_t0 = 0.0
         self.spk_enroll_status = ""
         self._spk_last_rej = (0.0, "")
-        self.dialog_mode = load_dialog_mode()  # "handsfree" | "ptt"
+        self.dialog_mode = load_dialog_mode()  # "handsfree" (小艺唤醒) | "ptt" (按住说话)
+        self.wake_word = load_wake_word()
+        self._wy_awake_until = 0.0  # monotonic deadline of 6s follow-up window after bare wake word
         self._ptt_tap_candidate = False
+
+    def _silence_ms_for_mode(self) -> int:
+        return WAKE_WORD_SILENCE_MS if self.dialog_mode == "handsfree" else HANDSFREE_SILENCE_MS
+
+    def _sync_wake_word(self) -> None:
+        w = load_wake_word()
+        if w != self.wake_word:
+            self.wake_word = w
+            self._wy_awake_until = 0.0
+            log(f"wake word updated -> {self.wake_word}")
+
+    def _extract_wake_prefix(self, text: str) -> tuple[str, str] | None:
+        """Return (matched_prefix, remainder) if text starts with wake word/homophone, else None."""
+        s_raw = re.sub(r"^(?:你好|hey|hi|嗨)[，,\s]*", "", (text or "").strip(), flags=re.I)
+        # tolerate leading single filler char like "嗯，小艺..."
+        s_raw = re.sub(r"^(?:嗯|那个|哎|唉)[，,\s]*", "", s_raw)
+        for w in sorted(_wake_variants(self.wake_word), key=len, reverse=True):
+            if s_raw.startswith(w):
+                rest = s_raw[len(w):].lstrip(" ，,。:：、！!~～")
+                return (w, rest)
+        return None
+
+    def _apply_wake_gate(self, text: str) -> tuple[str, str]:
+        """Wake-word gate (mode='xiaoyi'). Returns (action, clean_text):
+        'pass' (clean_text stripped & ready), 'drop' (ignore completely), 'armed' (bare wake handled).
+        """
+        self._sync_wake_word()
+        now_m = time.monotonic()
+        m = self._extract_wake_prefix(text)
+        if m is not None:
+            _, rest = m
+            rest_clean = rest.strip()
+            if rest_clean and re.search(r"[\u4e00-\u9fffA-Za-z0-9]", rest_clean):
+                self._wy_awake_until = 0.0
+                return ("pass", rest_clean)
+            # Bare wake word ("小艺" alone) -> enter 6-second follow-up window
+            self._wy_awake_until = now_m + 6.0
+            return ("armed", "")
+        # No wake word at start: allowed ONLY inside the 6s follow-up window after a bare wake word
+        if now_m < self._wy_awake_until:
+            self._wy_awake_until = 0.0
+            if text.strip():
+                return ("pass", text.strip())
+        log(f"xiaoyi mode: ignored speech without wake word {self.wake_word!r}: {text[:60]!r}")
+        return ("drop", "")
 
     # ---- capsule snapshot helpers
     @staticmethod
@@ -3773,12 +3862,17 @@ class VoiceDaemon:
     def _sync_dialog_mode(self) -> None:
         if self.capsule is not None:
             m = self.capsule.dialog_mode[0]
+            m = "handsfree" if m in ("handsfree", "xiaoyi") else "ptt"
             if m in ("handsfree", "ptt") and m != self.dialog_mode:
+                old_m = self.dialog_mode
                 self.dialog_mode = m
-                log(f"dialog mode changed -> {self.dialog_mode}")
+                self._wy_awake_until = 0.0
+                self.wake_word = load_wake_word()
+                log(f"dialog mode changed -> {self.dialog_mode} (wake_word={self.wake_word!r})")
                 if self.dialog_mode == "ptt" and self.handsfree:
-                    # Switching to PTT stops continuous hands-free listening cleanly
                     self.pause_handsfree()
+                # Do NOT rebuild audio/ASR stream inside settings sync (avoids recorder lock contention).
+                # Next wake (double-tap) starts cleanly with the new mode's silence_ms and hotwords.
 
     def _discard_tiny_recording(self) -> None:
         """Hotkey tap/double-tap guard: drop tiny accidental recording quietly."""
@@ -3932,6 +4026,11 @@ class VoiceDaemon:
             import volc_asr
             self.stream_sid += 1
             keywords = load_voice_terms()
+            self._sync_wake_word()
+            if self.dialog_mode == "handsfree":
+                for wkw in _wake_variants(self.wake_word)[:4]:
+                    if wkw not in keywords:
+                        keywords.insert(0, wkw)
             manual_n = len(keywords)
             # v18 A6: also feed installed app names (Start Menu / Desktop
             # shortcuts) to the ASR as hotwords.
@@ -4153,11 +4252,33 @@ class VoiceDaemon:
             "status": self.spk_enroll_status,
         }
 
-    def handle_utterance(self, text: str, pcm: bytes | None = None, _verified: bool = False) -> None:
+    def handle_utterance(self, text: str, pcm: bytes | None = None, _verified: bool = False,
+                         _wake_checked: bool = False) -> None:
         """Act on one finished transcript: stop word / continue / steer / new task."""
         text = (text or "").strip()
         if not text:
             return
+        self._sync_dialog_mode()
+        if self.dialog_mode == "handsfree" and not _wake_checked:
+            action, clean = self._apply_wake_gate(text)
+            if action == "drop":
+                self._partial_text = ""
+                self._partial_since = 0.0
+                self._partial_done = False
+                if self.handsfree and not self._task_active() and self.rec is not None:
+                    self.ui(state="listening", heard="", reply=f"待命 · 说「{self.wake_word} + 指令」唤醒")
+                elif self._task_active():
+                    self.ui(heard="")  # keep running task display clean
+                return
+            if action == "armed":
+                self._partial_text = ""
+                beep(988, 60)
+                log("xiaoyi wake word heard alone -> 6s follow-up window armed")
+                self.ui(state="listening", heard=f"（{self.wake_word}）", reply="我在，请直接说指令（6秒内有效）…")
+                return
+            text = clean  # strip wake word prefix before downstream logic
+            _wake_checked = True
+            log(f"xiaoyi wake matched -> command: {text[:80]!r}")
         if self._closed_latched:
             log(f"ignoring late utterance after close: {text[:40]!r}")
             return
@@ -4611,11 +4732,51 @@ class VoiceDaemon:
         if self.handsfree and self.rec is not None:
             return
         self._reset_voice_ephemeral()
-        if self.engine is None:
-            engine = Recorder()
-            if engine.open():
-                self.engine = engine
-        if self.engine is None or not self.engine.start():
+        # Force-release any stale microphone handle before opening a fresh one
+        if self.engine is not None and self.engine.opened:
+            try:
+                self.engine.stop()
+            except Exception:
+                pass
+        if self.engine is None or not getattr(self.engine, 'opened', False):
+            fresh_eng = Recorder()
+            if fresh_eng.open():
+                self.engine = fresh_eng
+        engine_ok = False
+        try:
+            # Run mic start on a short watchdog thread so a stale handle can never block 90s
+            import threading as _th
+            res_box = []
+            def _go():
+                try:
+                    if self.engine is None:
+                        eng = Recorder()
+                        if eng.open():
+                            self.engine = eng
+                    if self.engine is not None:
+                        # Re-open cleanly if handle is in a bad state (opened flag stale)
+                        if self.engine.opened and getattr(self.engine, '_stop', None) is not None and not self.engine._stop.is_set() and not self.engine.hdrs:
+                            self.engine.opened = False
+                        res_box.append(self.engine.start())
+                except Exception:
+                    res_box.append(False)
+            t_go = _th.Thread(target=_go, daemon=True)
+            t_go.start()
+            t_go.join(timeout=3.0)
+            engine_ok = bool(res_box and res_box[0])
+            if not engine_ok and t_go.is_alive():
+                # Stale handle blocked -> force recreate Recorder fresh handle once
+                log('handsfree: mic start timed out, recreating fresh Recorder handle')
+                try:
+                    fresh = Recorder()
+                    if fresh.open():
+                        self.engine = fresh
+                        engine_ok = bool(fresh.start())
+                except Exception:
+                    engine_ok = False
+        except Exception:
+            engine_ok = False
+        if not engine_ok:
             log("mic unavailable")
             beep(300, 200)
             self._terminal("error", "麦克风不可用")
@@ -4636,8 +4797,14 @@ class VoiceDaemon:
         self.hide_at = 0.0
         self._resume_listen_at = 0.0
         self._asr_restart_at = 0.0
-        self.ui_reset(state="listening", t0=self.rec_t0)
-        if self.start_asr_stream(silence_ms=HANDSFREE_SILENCE_MS) is None:
+        self._sync_dialog_mode()
+        self._wy_awake_until = 0.0
+        if self.dialog_mode == "handsfree":
+            self.ui_reset(state="listening", t0=self.rec_t0)
+            self.ui(reply=f"待命 · 说「{self.wake_word} + 指令」唤醒", action=f"点名才应（停顿 >{WAKE_WORD_SILENCE_MS/1000:.1f}s 执行）")
+        else:
+            self.ui_reset(state="listening", t0=self.rec_t0)
+        if self.start_asr_stream(silence_ms=self._silence_ms_for_mode()) is None:
             log("handsfree: streaming ASR unavailable (needs volc-realtime)")
             beep(300, 200)
             try:
@@ -4657,6 +4824,7 @@ class VoiceDaemon:
         if not self.handsfree or self.handsfree_paused:
             return
         self.handsfree_paused = True
+        self._wy_awake_until = 0.0
         self._reset_voice_ephemeral()
         self.abort_stream()
         if self.rec is not None:
@@ -4746,6 +4914,7 @@ class VoiceDaemon:
         clear the remembered goal and hide the capsule."""
         log("capsule cancel")
         self._closed_latched = True
+        self._wy_awake_until = 0.0
         self._spk_seq += 1
         self._spk_gate = False
         self._spk_gate_start = 0
@@ -4944,7 +5113,7 @@ class VoiceDaemon:
             self._spk_gate_start = 0
             self._spk_seq += 1
             self.abort_stream()
-            self.start_asr_stream(silence_ms=HANDSFREE_SILENCE_MS)
+            self.start_asr_stream(silence_ms=self._silence_ms_for_mode())
             return
         seg = bytes(rec.buf[min(self._spk_gate_start, len(rec.buf)):])
         if len(seg) < int(16000 * 2 * 1.0):
@@ -4961,7 +5130,9 @@ class VoiceDaemon:
     def _voice_onset_check(self) -> None:
         """v18 A5: local RMS voice onset (50 ms above ~0.018) pauses the live
         task immediately, before ASR produces any partial text."""
-        if self._speaker_lock_active():
+        if self._speaker_lock_active() or self.dialog_mode == "handsfree":
+            if self.rec is not None:
+                self.rec.loud_ms = 0.0
             return
         rec = self.rec
         if rec is None:
@@ -5146,7 +5317,7 @@ class VoiceDaemon:
                             if self.capsule is not None:
                                 self.capsule.render(self.snap)
                             continue
-                        self.handle_utterance(vtext, _verified=True)
+                        self.handle_utterance(vtext, _verified=True, _wake_checked=True)
                     elif kind == "spk_gate_verdict":
                         seq, ok, score = ev[1], ev[2], ev[3]
                         if seq != self._spk_seq:
@@ -5171,7 +5342,7 @@ class VoiceDaemon:
                             self.rec_sent = 0
                             self._reset_voice_ephemeral()
                             self.abort_stream()
-                            self.start_asr_stream(silence_ms=HANDSFREE_SILENCE_MS)
+                            self.start_asr_stream(silence_ms=self._silence_ms_for_mode())
                     elif kind == "spk_enroll_done":
                         self.spk_enrolling = False
                         self.spk_enroll_status = str(ev[2])
@@ -5179,29 +5350,44 @@ class VoiceDaemon:
                     elif kind == "asr_partial":
                         if ev[1] == self.stream_sid and ev[2]:
                             txt = str(ev[2]).strip()
-                            self.ui(heard=txt)
-                            if txt != self._partial_text:
-                                self._partial_text = txt
-                                self._partial_since = time.monotonic()
-                                self._partial_done = False
-                            self._maybe_early_partial(txt)
-                            if (self.handsfree and self._task_active() and not self.voice_interrupted
-                                    and len(txt) >= 2 and not self._speaker_lock_active()):
-                                log("voice interrupt (hands-free): pausing live task, listening...")
-                                self._remember_run("paused")
-                                self.stop_current("voice interrupt")
-                                self.task_gen += 1
-                                self.task_proc = None
-                                self.task_stopped = False
-                                self.voice_interrupted = True
-                                self._reset_voice_ephemeral()
-                                self.ui(state="listening")
-                            elif (self.handsfree and self._task_active() and not self.voice_interrupted
-                                    and not self._spk_gate and len(txt) >= 2 and self._speaker_lock_active()
-                                    and self.rec is not None):
-                                self._spk_gate = True
-                                self._spk_gate_start = max(0, len(self.rec.buf) - 16000)
-                                self._spk_gate_t0 = time.monotonic()
+                            self._sync_dialog_mode()
+                            if self.dialog_mode == "handsfree":
+                                # Only surface partial on HUD when it carries the wake word or follow-up window is open
+                                is_wake_partial = (self._extract_wake_prefix(txt) is not None
+                                                   or time.monotonic() < self._wy_awake_until)
+                                if is_wake_partial:
+                                    self.ui(heard=txt)
+                                    if self._task_active() and self._extract_wake_prefix(txt) is not None:
+                                        # Heard wake word while task running: DO NOT pause yet; wait for full sentence (>1.5s pause)
+                                        self.ui(state="running", action="听到唤醒词，正在听完整指令（说完停顿即执行）…")
+                                else:
+                                    if self.snap.get("heard"):
+                                        self.ui(heard="")
+                                # Never early-execute or barge-in on partial without wake verification
+                            else:
+                                self.ui(heard=txt)
+                                if txt != self._partial_text:
+                                    self._partial_text = txt
+                                    self._partial_since = time.monotonic()
+                                    self._partial_done = False
+                                self._maybe_early_partial(txt)
+                                if (self.handsfree and self._task_active() and not self.voice_interrupted
+                                        and len(txt) >= 2 and not self._speaker_lock_active()):
+                                    log("voice interrupt (hands-free): pausing live task, listening...")
+                                    self._remember_run("paused")
+                                    self.stop_current("voice interrupt")
+                                    self.task_gen += 1
+                                    self.task_proc = None
+                                    self.task_stopped = False
+                                    self.voice_interrupted = True
+                                    self._reset_voice_ephemeral()
+                                    self.ui(state="listening")
+                                elif (self.handsfree and self._task_active() and not self.voice_interrupted
+                                        and not self._spk_gate and len(txt) >= 2 and self._speaker_lock_active()
+                                        and self.rec is not None):
+                                    self._spk_gate = True
+                                    self._spk_gate_start = max(0, len(self.rec.buf) - 16000)
+                                    self._spk_gate_t0 = time.monotonic()
                     elif kind == "asr_final":
                         if ev[1] == self.stream_sid:
                             self.on_stream_final(ev[2] or "")
@@ -5232,7 +5418,7 @@ class VoiceDaemon:
                         and self._asr_restart_at and now_m >= self._asr_restart_at):
                     self._asr_restart_at = 0.0
                     self.rec_sent = len(self.rec.buf)
-                    if self.start_asr_stream(silence_ms=HANDSFREE_SILENCE_MS) is None:
+                    if self.start_asr_stream(silence_ms=self._silence_ms_for_mode()) is None:
                         self._asr_restart_at = now_m + 2.0
                 if (self._resume_listen_at and now_m >= self._resume_listen_at
                         and self.handsfree and self.rec is not None and not self._task_active()
