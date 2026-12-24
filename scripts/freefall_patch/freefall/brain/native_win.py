@@ -17,6 +17,7 @@ import re
 import shutil
 import sys
 import time
+import winreg
 from ctypes import wintypes
 from pathlib import Path
 
@@ -40,6 +41,120 @@ _ALIASES = {
     "计算器": ("calc", "calculatorapp", "calculator"),
     "设置": ("systemsettings",),
     "终端": ("windowsterminal", "powershell", "cmd"),
+    "edge": ("msedge", "microsoft edge"),
+    "微软浏览器": ("msedge", "microsoft edge"),
+    "microsoft edge": ("msedge", "microsoft edge"),
+    "谷歌浏览器": ("chrome", "google chrome"),
+    "chrome": ("chrome",),
+    "浏览器": ("msedge", "chrome", "firefox"),
+    "默认浏览器": ("msedge", "chrome", "firefox"),
+    "火狐": ("firefox",),
+    "firefox": ("firefox",),
+    "wps": ("wps", "wps office"),
+    "任务管理器": ("taskmgr",),
+    "task manager": ("taskmgr",),
+    "画图": ("mspaint", "paint"),
+    "截图工具": ("snippingtool",),
+    "设备管理器": ("devmgmt.msc",),
+    "控制面板": ("control",),
+    "cmd": ("cmd",),
+    "命令提示符": ("cmd",),
+    "powershell": ("powershell",),
+}
+
+# Windows shell namespace / special locations. `open "此电脑"` must go straight
+# to This PC (drives view) via shell:MyComputerFolder — Win+E opens Home ("主文件夹")
+# on Windows 11 and spawns a NEW window every press, which used to make the
+# planner press Win+E 3 times when it could not see drive letters.
+_SHELL_SPECIAL = {
+    "此电脑": "shell:MyComputerFolder",
+    "这台电脑": "shell:MyComputerFolder",
+    "我的电脑": "shell:MyComputerFolder",
+    "电脑": "shell:MyComputerFolder",
+    "this pc": "shell:MyComputerFolder",
+    "my computer": "shell:MyComputerFolder",
+    "computer": "shell:MyComputerFolder",
+    "回收站": "shell:RecycleBinFolder",
+    "recycle bin": "shell:RecycleBinFolder",
+    "控制面板": "shell:ControlPanelFolder",
+    "control panel": "shell:ControlPanelFolder",
+    "网络": "shell:NetworkPlacesFolder",
+    "网上邻居": "shell:NetworkPlacesFolder",
+    "桌面": str(Path.home() / "Desktop"),
+    "下载": str(Path.home() / "Downloads"),
+    "文档": str(Path.home() / "Documents"),
+}
+
+# Known exe candidates for Start Menu fuzzy lookup + App Paths lookup.
+_KNOWN_EXE_CANDIDATES = {
+    "msedge": ("msedge.exe",),
+    "microsoft edge": ("msedge.exe",),
+    "edge": ("msedge.exe",),
+    "浏览器": ("msedge.exe", "chrome.exe", "firefox.exe"),
+    "默认浏览器": ("msedge.exe", "chrome.exe", "firefox.exe"),
+    "chrome": ("chrome.exe",),
+    "google chrome": ("chrome.exe",),
+    "谷歌浏览器": ("chrome.exe",),
+    "firefox": ("firefox.exe",),
+    "火狐": ("firefox.exe",),
+    "微信": ("weixin.exe", "wechat.exe"),
+    "wechat": ("wechat.exe", "weixin.exe"),
+    "weixin": ("weixin.exe",),
+    "qq": ("qq.exe",),
+    "word": ("winword.exe",),
+    "excel": ("excel.exe",),
+    "ppt": ("powerpnt.exe",),
+    "powerpoint": ("powerpnt.exe",),
+    "wps": ("wps.exe",),
+    "记事本": ("notepad.exe",),
+    "notepad": ("notepad.exe",),
+    "画图": ("mspaint.exe",),
+    "计算器": ("calc.exe",),
+    "任务管理器": ("taskmgr.exe",),
+    "taskmgr": ("taskmgr.exe",),
+    "截图工具": ("snippingtool.exe",),
+    "终端": ("wt.exe", "powershell.exe", "cmd.exe"),
+    "terminal": ("wt.exe",),
+}
+
+# Applications where "open X" when X is ALREADY running should switch to the
+# existing window instead of spawning another instance. (Office apps are
+# deliberately NOT in this list: "open Word" often means a new document.)
+_SINGLETON_SWITCH_APPS = {
+    "msedge": ("msedge",),
+    "edge": ("msedge",),
+    "浏览器": ("msedge", "chrome", "firefox"),
+    "默认浏览器": ("msedge", "chrome", "firefox"),
+    "microsoft edge": ("msedge",),
+    "chrome": ("chrome",),
+    "google chrome": ("chrome",),
+    "firefox": ("firefox",),
+    "微信": ("weixin", "wechat"),
+    "wechat": ("wechat", "weixin"),
+    "weixin": ("weixin",),
+    "qq": ("qq",),
+    "记事本": ("notepad",),
+    "notepad": ("notepad",),
+    "计算器": ("calculatorapp", "calcapplication", "calc"),
+    "calculator": ("calculatorapp", "calcapplication", "calc"),
+    "任务管理器": ("taskmgr",),
+    "taskmgr": ("taskmgr",),
+    "任务管理": ("taskmgr",),
+    "资源管理器": ("explorer",),
+    "文件资源管理器": ("explorer",),
+    "explorer": ("explorer",),
+}
+
+# Also match aliases when _find_window looks for a singleton app by exe stem.
+_SINGLETON_TITLE_EXES = {
+    "msedge": ("msedge",),
+    "chrome": ("chrome",),
+    "firefox": ("firefox",),
+    "weixin": ("weixin", "wechat"),
+    "wechat": ("wechat", "weixin"),
+    "qq": ("qq",),
+    "notepad": ("notepad",),
+    "calculatorapp": ("calculatorapp", "applicationframehost"),
 }
 
 _SKIP_CLASSES = {
@@ -78,6 +193,10 @@ if sys.platform == "win32":
     _user32.ShowWindow.restype = wintypes.BOOL
     _user32.SetForegroundWindow.argtypes = [wintypes.HWND]
     _user32.SetForegroundWindow.restype = wintypes.BOOL
+    _user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+    _user32.AttachThreadInput.restype = wintypes.BOOL
+    _kernel32.GetCurrentThreadId.argtypes = []
+    _kernel32.GetCurrentThreadId.restype = wintypes.DWORD
     _user32.BringWindowToTop.argtypes = [wintypes.HWND]
     _user32.BringWindowToTop.restype = wintypes.BOOL
     _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
@@ -200,21 +319,63 @@ def focus_window(name: str, dry_run: bool = False) -> str:
     if dry_run:
         return f"dry run: would focus window {label}"
     hwnd = found["hwnd"]
+    _force_foreground(hwnd)
+    return f"focused window {label} (foreground={_user32.GetForegroundWindow() == hwnd})"
+
+
+def explorer_windows() -> list[dict]:
+    """Visible File Explorer (CabinetWClass) windows with their window titles."""
+    if sys.platform != "win32":
+        return []
+    out: list[dict] = []
+
+    @_ENUMPROC
+    def each(hwnd: int, _lp: int) -> bool:
+        if _user32.IsWindowVisible(hwnd) and _class_name(hwnd) in ("CabinetWClass", "ExploreWClass"):
+            out.append({"hwnd": int(hwnd), "title": _title(hwnd)})
+        return True
+
+    _user32.EnumWindows(each, 0)
+    return out
+
+
+def focus_explorer(dry_run: bool = False) -> str:
+    """Bring an ALREADY OPEN Explorer window to the front (never spawns a new one)."""
+    wins = explorer_windows()
+    if not wins:
+        raise ValueError("no Explorer window is currently open")
+    hwnd = wins[0]["hwnd"]
+    title = wins[0]["title"]
+    if dry_run:
+        return f"dry run: would focus Explorer {title!r}"
     if _user32.IsIconic(hwnd):
-        _user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        _user32.ShowWindow(hwnd, 9)
     else:
-        _user32.ShowWindow(hwnd, 5)  # SW_SHOW
+        _user32.ShowWindow(hwnd, 5)
     _user32.BringWindowToTop(hwnd)
     _user32.SetForegroundWindow(hwnd)
-    time.sleep(0.12)
+    time.sleep(0.08)
     if _user32.GetForegroundWindow() != hwnd:
-        # The foreground lock can refuse a background process; a synthetic Alt
-        # key tap is the standard one-off unlock.
         _user32.keybd_event(0xA4, 0x38, 0, 0)
         _user32.keybd_event(0xA4, 0x38, 0x0002, 0)
         _user32.SetForegroundWindow(hwnd)
-        time.sleep(0.1)
-    return f"focused window {label}"
+        time.sleep(0.08)
+    return f"focused existing Explorer window {title!r} (no new window spawned)"
+
+
+def foreground_window_desc() -> str:
+    """Short 'title (process)' of the current foreground window for prompt context."""
+    if sys.platform != "win32":
+        return "unknown"
+    try:
+        hwnd = int(_user32.GetForegroundWindow() or 0)
+        if not hwnd:
+            return "none"
+        title = _title(hwnd) or _class_name(hwnd)
+        exe = _exe_stem(_pid_of(hwnd)).lower() or "?"
+        return f'"{title[:60]}" ({exe})'
+    except Exception:
+        return "unknown"
 
 
 def _normalize_path(s: str) -> str:
@@ -236,39 +397,128 @@ def _normalize_path(s: str) -> str:
 
 
 def _find_start_menu_shortcut(name: str) -> Path | None:
-    q = name.lower().strip()
-    if not q:
+    """Find a user-facing Start Menu shortcut. NEVER returns Startup scripts
+    (e.g. wa-edge-debug.lnk) or uninstallers; exact stem beats partial match,
+    and partial match requires a >=2-char (CJK) / >=3-char query."""
+    q_raw = name.lower().strip()
+    q_variants = {q_raw}
+    for alias in _ALIASES.get(q_raw, ()):
+        if len(alias) >= 2:
+            q_variants.add(alias.lower())
+    # Human-readable names that shortcuts actually use
+    human_names = {
+        "msedge": ("microsoft edge", "edge"),
+        "edge": ("microsoft edge", "edge"),
+        "浏览器": ("microsoft edge", "edge"),
+        "wps": ("wps office", "wps"),
+        "记事本": ("notepad", "记事本"),
+    }.get(q_raw, ())
+    q_variants.update(human_names)
+    q_variants = {v for v in q_variants if v}
+    q_lens = {
+        v: (2 if any("一" <= c <= "鿿" for c in v) else (2 if v in ("qq", "yy", "ps", "pr", "ae") else 3))
+        for v in q_variants
+    }
+    if len(q_raw) < 2:
         return None
+
     dirs = [
         Path(os.environ.get("APPDATA", "")) / "Microsoft/Windows/Start Menu/Programs",
         Path(os.environ.get("ProgramData", "")) / "Microsoft/Windows/Start Menu/Programs",
     ]
-    exact: list[Path] = []
-    partial: list[Path] = []
+    exact: list[tuple[int, Path]] = []
+    partial: list[tuple[int, Path]] = []
     for d in dirs:
         if not d.is_dir():
             continue
+        for root, _subdirs, files in os.walk(d):
+            # NEVER look inside Startup (self-start scripts/debug launchers)
+            if os.path.basename(root).lower() == "startup":
+                continue
+            for fn in files:
+                if not fn.lower().endswith(".lnk"):
+                    continue
+                low_fn = fn.lower()
+                if any(bad in low_fn for bad in ("uninstall", "卸载", "debug", "调试", "readme", "文档说明", "官网")):
+                    continue
+                stem = Path(fn).stem.lower()
+                if not all(ch.isprintable() for ch in stem):
+                    continue
+                p = Path(root) / fn
+                for q in q_variants:
+                    if len(q) < q_lens[q]:
+                        continue
+                    if stem == q:
+                        exact.append((len(stem), p))
+                    elif q in stem:
+                        # Penalize longer unrelated names (e.g. "Edge update" vs "Edge")
+                        partial.append((len(stem), p))
+    pool = sorted(exact) if exact else sorted(partial)
+    return pool[0][1] if pool else None
+
+
+def _lookup_app_path(exe_file: str) -> str | None:
+    """Resolve an exe via Windows App Paths registry (HKCU then HKLM)."""
+    key_suffix = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths" + "\\" + exe_file
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
         try:
-            for p in d.rglob("*.lnk"):
-                stem = p.stem.lower()
-                if stem == q:
-                    exact.append(p)
-                elif q in stem:
-                    partial.append(p)
+            with winreg.OpenKey(hive, key_suffix) as k:
+                val, _ = winreg.QueryValueEx(k, "")
+                val = os.path.expandvars(str(val or "").strip().strip('"'))
+                if val and Path(val).exists():
+                    return val
         except OSError:
             continue
-    pool = exact or partial
-    if not pool:
-        return None
-    pool.sort(key=lambda p: (len(p.stem), str(p).lower()))
-    return pool[0]
+    # Fallback well-known browser/system install locations
+    known_dirs = [
+        r"C:\Program Files (x86)\Microsoft\Edge\Application",
+        r"C:\Program Files\Microsoft\Edge\Application",
+        r"C:\Program Files\Google\Chrome\Application",
+        r"C:\Program Files (x86)\Google\Chrome\Application",
+        r"C:\Program Files\Mozilla Firefox",
+        os.environ.get("ProgramData", r"C:\ProgramData") + r"\Microsoft\WindowsApps",
+        os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WindowsApps"),
+        r"C:\Windows\System32",
+    ]
+    for kd in known_dirs:
+        cand = Path(kd) / exe_file
+        if cand.exists():
+            return str(cand)
+    return None
+
+
+def _resolve_exe_candidates(cands) -> str | None:
+    for c in cands:
+        cl = c.lower().removesuffix(".exe")
+        # Explicit .msc / .cpl system snap-ins live in System32
+        if c.lower().endswith((".msc", ".cpl")):
+            sys_p = Path(r"C:\Windows\System32") / c
+            if sys_p.exists():
+                return str(sys_p)
+            continue
+        found = shutil.which(c) or shutil.which(cl + ".exe")
+        if found and Path(found).exists():
+            return found
+        ap = _lookup_app_path(cl + ".exe")
+        if ap:
+            return ap
+    return None
 
 
 def resolve_open_target(target: str) -> tuple[str, str]:
-    s = " ".join((target or "").split())
+    s = " ".join((target or "").split()).strip('"“”')
     if not s:
         raise ValueError('open needs a target, e.g. open "https://example.com" or open "桌面/data"')
-    if re.match(r"^(https?://|mailto:)", s, re.I):
+    if s.lower() in _SHELL_SPECIAL:
+        res_s = _SHELL_SPECIAL[s.lower()]
+        return ("folder" if res_s.startswith("shell:") is False else "special"), res_s
+    # Single drive letter like C盘 / C: -> open the drive root
+    m_drv = re.fullmatch(r"([a-zA-Z])\s*(?:盘|:|：)(?:[\\/])?", s)
+    if m_drv:
+        drive = m_drv.group(1).upper() + ":\\"
+        if os.path.isdir(drive):
+            return "folder", drive
+    if re.match(r"^(https?://|mailto:|shell:)", s, re.I):
         return "url", s
     if re.match(r"^www\.", s, re.I):
         return "url", "https://" + s
@@ -286,42 +536,249 @@ def resolve_open_target(target: str) -> tuple[str, str]:
                 return ("folder" if c.is_dir() else "file", str(c))
         except OSError:
             continue
+    # Built-in aliases / executable names on PATH or Windows App Paths registry.
+    # Resolve EXEs BEFORE Start-Menu fuzzy lookup so "Edge" never hits a random
+    # Startup script like wa-edge-debug.lnk or an unrelated shortcut.
+    low = s.lower()
+    candidates = [s]
+    if low in _ALIASES:
+        candidates += list(_ALIASES[low])
+    exe_cands = []
+    for cand in candidates:
+        exe_cands.append(cand if cand.lower().endswith((".exe", ".msc", ".cpl")) else cand + ".exe")
+        if cand in candidates:
+            exe_cands.append(cand)
+    exe_cands.extend(_KNOWN_EXE_CANDIDATES.get(low, ()))
+    resolved_exe = _resolve_exe_candidates(exe_cands)
+    if resolved_exe:
+        return "app", resolved_exe
     lnk = _find_start_menu_shortcut(s)
     if lnk is not None:
         return "app", str(lnk)
-    # Built-in aliases / executable names on PATH (notepad, calc, explorer, wt...).
-    candidates = [s]
-    low = s.lower()
-    if low in _ALIASES:
-        candidates += list(_ALIASES[low])
-    for cand in candidates:
-        for exe in (cand, cand + ".exe"):
-            found = shutil.which(exe)
-            if found:
-                return "app", found
-    if low in ("设置", "settings"):
+    if low in ("设置", "settings", "windows设置"):
         return "app", "ms-settings:"
-    return "app", s
+    if low in ("画图", "paint", "mspaint"):
+        return "app", "shell:AppsFolder\\Microsoft.Paint_8wekyb3d8bbwe!App"
+    # Last-resort for exact ASCII exe-like names ONLY; anything else raises a clear
+    # error so the planner uses Start search / desktop icon instead of ShellExecute rc=2.
+    if re.fullmatch(r"[A-Za-z0-9_.\-]{2,60}", s) and not s.lower().endswith(".exe"):
+        exe_ap = _lookup_app_path(s.lower() + ".exe")
+        if exe_ap:
+            return "app", exe_ap
+    if re.fullmatch(r"[A-Za-z0-9_.\- ]+\.(exe|msc|cpl|bat|cmd|lnk)", s, re.I):
+        return "app", s
+    raise ValueError(f'找不到应用或路径 "{target}"（不在开始菜单、App Paths 或常见路径中）')
 
 
-def shell_open(target: str, dry_run: bool = False) -> str:
-    if sys.platform != "win32":
-        raise RuntimeError("shell open is only implemented on Windows")
-    kind, res = resolve_open_target(target)
-    if dry_run:
-        return f'dry run: would open {kind}: "{res}"'
+def _force_foreground(hwnd: int) -> None:
+    """Bring a window to the foreground reliably even against Windows foreground lock."""
+    if not hwnd:
+        return
+    if _user32.IsIconic(hwnd):
+        _user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    else:
+        _user32.ShowWindow(hwnd, 5)  # SW_SHOW
+    _user32.BringWindowToTop(hwnd)
+    _user32.SetForegroundWindow(hwnd)
+    time.sleep(0.06)
+    if _user32.GetForegroundWindow() != hwnd:
+        # Synthetic Alt tap + AttachThreadInput unlock
+        cur_tid = _kernel32.GetCurrentThreadId()
+        fg_tid = _user32.GetWindowThreadProcessId(_user32.GetForegroundWindow(), None)
+        if fg_tid and fg_tid != cur_tid:
+            _user32.AttachThreadInput(cur_tid, fg_tid, True)
+        _user32.keybd_event(0xA4, 0x38, 0, 0)
+        _user32.keybd_event(0xA4, 0x38, 0x0002, 0)
+        _user32.SetForegroundWindow(hwnd)
+        _user32.BringWindowToTop(hwnd)
+        if fg_tid and fg_tid != cur_tid:
+            _user32.AttachThreadInput(cur_tid, fg_tid, False)
+        time.sleep(0.08)
+
+
+def _explorer_titles() -> dict[int, str]:
+    return {w["hwnd"]: w["title"] for w in explorer_windows()}
+
+
+_THIS_PC_TITLES = {"此电脑", "我的电脑", "这台电脑", "this pc"}
+
+
+def _is_this_pc_title(title: str) -> bool:
+    t = (title or "").strip().lower()
+    return t in _THIS_PC_TITLES or t.startswith("此电脑 ") or t.startswith("this pc ")
+
+
+def _visible_top_windows() -> list[tuple[int, str, str]]:
+    """All visible non-tool top-level app windows: (hwnd, title, exe_stem_lower)."""
+    out: list[tuple[int, str, str]] = []
+
+    @_ENUMPROC
+    def each(hwnd: int, _lp: int) -> bool:
+        if not _user32.IsWindowVisible(hwnd):
+            return True
+        cls = _class_name(hwnd)
+        if cls in _SKIP_CLASSES or _user32.GetWindowLongW(hwnd, -20) & 0x80:
+            return True
+        title = _title(hwnd)
+        if not title.strip():
+            return True
+        out.append((int(hwnd), title, (_exe_stem(_pid_of(hwnd)) or "").lower()))
+        return True
+
+    _user32.EnumWindows(each, 0)
+    return out
+
+
+def _window_matches_app(exe_stem: str, title: str, exe_names: tuple[str, ...], target_hint: str = "") -> bool:
+    ex = (exe_stem or "").lower()
+    names_low = {e.lower() for e in exe_names}
+    if ex in names_low:
+        if "explorer" in names_low:
+            cls_check = True
+        return True
+    # Store / packaged apps (Notepad on Win11 can run under packaged exe or ApplicationFrameHost)
+    if ex in ("applicationframehost", "notepad", "calculatorapp") and (
+        names_low & {"notepad", "calculatorapp", "calc"}
+    ):
+        tl = title.lower()
+        return (
+            "记事本" in title or "notepad" in tl
+            if "notepad" in names_low
+            else ("计算器" in title or "calculator" in tl)
+        )
+    return False
+
+
+def _do_shell_open(res: str) -> None:
     try:
         os.startfile(res)  # type: ignore[attr-defined]
     except OSError:
         rc = _shell32.ShellExecuteW(None, "open", res, None, None, 1)
         if not rc or rc <= 32:
             raise RuntimeError(f'Windows could not open "{res}" (ShellExecuteW returned {rc})')
-    label = {
-        "url": "URL in default browser",
-        "folder": "folder in Explorer",
-        "file": "file",
-        "app": "app",
-    }.get(kind, kind)
+
+
+def _bring_any_to_front(cands: list[tuple[int, str]]) -> str | None:
+    if not cands:
+        return None
+    hwnd, title = cands[0]
+    _force_foreground(hwnd)
+    return title
+
+
+def shell_open(target: str, dry_run: bool = False) -> str:
+    """Open a URL / folder / file / app and ALWAYS bring its window to the foreground.
+
+    Rules that prevent every 'opened in taskbar but hidden' or 'spawned 5 windows' bug:
+    - For singleton apps (browsers, WeChat, Notepad, Calculator, Task Manager): if a
+      window of that app is ALREADY open, focus it to the front instead of launching again.
+    - For special folders (此电脑, 回收站, 控制面板): if already open, focus it to front.
+    - After launching a new window, poll up to 3.5s to find the NEW window and force it
+      to the foreground (bypassing Windows foreground-lock via AttachThreadInput + Alt tap).
+    - URLs open in default browser; we do NOT force-focus for URLs (browser handles itself,
+      and stealing focus on URL open is unnecessary if user keeps working)."""
+    if sys.platform != "win32":
+        raise RuntimeError("shell open is only implemented on Windows")
+    kind, res = resolve_open_target(target)
+    low = (target or "").strip().lower()
+    if dry_run:
+        return f'dry run: would open {kind}: "{res}"'
+
+    # --- Special folders: This PC, Recycle Bin, Control Panel, Desktop/Downloads/Documents ---
+    if kind == "special" or (kind == "folder" and os.path.isdir(res)):
+        is_this_pc = res.lower() == "shell:mycomputerfolder"
+        before_exp = _explorer_titles()
+        if is_this_pc:
+            existing = [(h, t) for h, t in before_exp.items() if _is_this_pc_title(t)]
+        elif low in ("回收站", "recycle bin"):
+            existing = [(h, t) for h, t in before_exp.items() if "回收站" in t]
+        else:
+            want_t = os.path.basename(os.path.normpath(res)).lower()
+            existing = [
+                (h, t) for h, t in before_exp.items()
+                if t.lower() == want_t or t.lower().endswith(" - " + want_t)
+            ]
+        if existing:
+            t = _bring_any_to_front(existing)
+            return f'focused ALREADY-OPEN window "{t}" to the foreground — no new window opened, task complete'
+
+        rc = _shell32.ShellExecuteW(None, "open", res, None, None, 1)
+        if not rc or rc <= 32:
+            _do_shell_open(res)
+        found_t = None
+        for _ in range(35):  # up to 3.5s
+            time.sleep(0.1)
+            cur = _explorer_titles()
+            if is_this_pc:
+                news = [(h, t) for h, t in cur.items() if (h not in before_exp and _is_this_pc_title(t))]
+            elif low in ("回收站", "recycle bin"):
+                news = [(h, t) for h, t in cur.items() if (h not in before_exp and "回收站" in t)]
+            else:
+                want_t = os.path.basename(os.path.normpath(res)).lower()
+                news = [(h, t) for h, t in cur.items() if h not in before_exp and want_t in t.lower()]
+            if news:
+                found_t = _bring_any_to_front(news)
+                break
+        if found_t:
+            return f'opened and brought to FOREGROUND: "{found_t}" (already open & in front, do NOT open again)'
+        return f'opened "{res}" (folder launch requested; check next screenshot for window)'
+
+    # --- Regular apps (kind == app) ---
+    if kind == "app" and res.lower().startswith("ms-settings:"):
+        _do_shell_open(res)
+        return f'opened settings page: "{res}"'
+    if kind == "app" and res.lower().startswith("shell:appsfolder"):
+        _do_shell_open(res)
+        pre_hwnds_app = {w[0] for w in _visible_top_windows()}
+        for _ in range(25):
+            time.sleep(0.15)
+            new_wins = [(h, t) for (h, t, ex) in _visible_top_windows() if h not in pre_hwnds_app]
+            if new_wins:
+                t = _bring_any_to_front(new_wins)
+                return f'opened app via {res} and brought window "{t}" to FOREGROUND'
+        return f'opened shell app: "{res}"'
+
+    singleton_exes: tuple[str, ...] | None = None
+    target_exe_stem = ""
+    if kind == "app" and res.lower().endswith(".exe"):
+        target_exe_stem = Path(res).stem.lower()
+    if low in _SINGLETON_SWITCH_APPS:
+        singleton_exes = _SINGLETON_SWITCH_APPS[low]
+    elif target_exe_stem and target_exe_stem in _SINGLETON_SWITCH_APPS:
+        singleton_exes = _SINGLETON_SWITCH_APPS[target_exe_stem]
+
+    pre_snap = _visible_top_windows()
+    pre_hwnds = {w[0] for w in pre_snap}
+
+    if singleton_exes:
+        existing = [
+            (h, t) for (h, t, ex) in pre_snap
+            if _window_matches_app(ex, t, singleton_exes, target_hint=low)
+        ]
+        # Do not hijack user's existing browser window for "打开浏览器" — only focus it,
+        # which is exactly what "打开浏览器" means when Edge is already running.
+        if existing:
+            t = _bring_any_to_front(existing)
+            return f'switched to ALREADY-RUNNING app window "{t}" in foreground (did not launch duplicate)'
+
+    _do_shell_open(res)
+
+    if kind == "app" and target_exe_stem:
+        ex_names = singleton_exes or (target_exe_stem,)
+        for _ in range(35):  # up to 3.5s
+            time.sleep(0.1)
+            wins = _visible_top_windows()
+            news = [
+                (h, t) for (h, t, ex) in wins
+                if h not in pre_hwnds and _window_matches_app(ex, t, ex_names, target_hint=low)
+            ]
+            if news:
+                t = _bring_any_to_front(news)
+                return f'opened app "{Path(res).name}" and brought window "{t}" to the FOREGROUND (task complete, do NOT open again)'
+        # App launched but window not yet detected (slow start)
+        return f'launched "{res}" (window still starting; do NOT open again — switch with window command if needed)'
+
+    label = {"url": "URL in default browser", "file": "file", "app": "app"}.get(kind, kind)
     return f'opened {label}: "{res}"'
 
 

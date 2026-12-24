@@ -1434,6 +1434,28 @@ class Brain:
                 from .native_win import maximize_window
                 self._fast_action(cmd, timing, lambda: maximize_window("current", dry_run=bool(self.cfg.dry_run)))
                 return
+            if keys_l in (["cmd", "e"], ["win", "e"]):
+                # Win+E on Windows 11 opens Home (主文件夹), NOT This PC, and every
+                # press spawns a NEW Explorer window. Allow at most one Win+E per task;
+                # later presses focus the already-open Explorer window instead.
+                now_e = time.monotonic()
+                last_e = getattr(self, "_last_wine_t", 0.0)
+                if last_e and now_e - last_e < 600.0:
+                    if assessment is not None:
+                        assessment.cancel()
+                    from .native_win import focus_explorer
+                    cmd = Command("window", {"text": "资源管理器"}, 'window "资源管理器"', cmd.index, source=cmd.as_written)
+                    timing.extra["rewritten_from"] = "win+e"
+                    self._fast_action(
+                        cmd, timing,
+                        lambda: focus_explorer(dry_run=bool(self.cfg.dry_run)),
+                    )
+                    self.feedback.append(
+                        "Win+E was already pressed earlier and each press opens a NEW window; "
+                        "focused the existing Explorer window instead. Do NOT press Win+E again."
+                    )
+                    return
+                self._last_wine_t = now_e
             if keys_l == ["f11"]:
                 # Block F11 spam: at most once per 20 s in this run; redirect casual "最大化" away from F11.
                 now_m = time.monotonic()
@@ -1620,9 +1642,19 @@ class Brain:
                 timing.dispatched_t = self.clock.now()
                 timing.extra["verdict"] = "deny"
                 timing.extra["duplicate_open"] = True
-                msg = (f"You ALREADY ran open on {cmd.args.get('text')!r} earlier in this task. Do NOT repeat open — it spawns duplicate tabs/windows. "
-                       "Look at the current screenshot: if the app/window exists in the background, switch to it with window AppName (or its app name); "
-                       "if it is still loading, issue wait 800 and check the screenshot next turn.")
+                focused_msg = ""
+                if sys.platform == "win32":
+                    try:
+                        from .native_win import focus_explorer, focus_window, explorer_windows
+                        if norm_target in ("此电脑", "这台电脑", "我的电脑", "this pc", "资源管理器", "文件资源管理器", "文件夹"):
+                            if explorer_windows():
+                                focused_msg = " " + focus_explorer(dry_run=bool(self.cfg.dry_run)) + "."
+                        else:
+                            focused_msg = " " + focus_window(cmd.args.get("text") or "", dry_run=bool(self.cfg.dry_run)) + "."
+                    except Exception:
+                        pass
+                msg = (f"You ALREADY opened {cmd.args.get('text')!r} earlier in this task. Do NOT repeat open — it spawns duplicate tabs/windows.{focused_msg} "
+                       "If the window still is not visible, issue wait 800 and check the next screenshot; never press Win+E to open it again.")
                 self.feedback.append(msg)
                 self.confirmed.append(f"{cmd.as_written} (skipped: duplicate open in this task)")
                 self.print(f"  SKIPPED {cmd.raw}: duplicate open prevented")
@@ -2236,6 +2268,25 @@ class Brain:
             or (self.frame_ready and frame is not None and not self.frame_ready(frame))
         )
 
+    async def _run_uia_guarded(self, fn, frame, space):
+        """Serialize UIA scans via a cross-task thread-safe lock so a timed-out
+        6s Explorer scan is never stacked on top of a fresh scan in the next turn."""
+        import threading
+        lock = getattr(Brain, "_uia_global_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            Brain._uia_global_lock = lock
+
+        def work():
+            if not lock.acquire(blocking=False):
+                return None
+            try:
+                return fn(frame, space)
+            finally:
+                lock.release()
+
+        return await asyncio.to_thread(work)
+
     async def _turn(self, turn: int) -> tuple[int, bool]:
         """Run one planner turn. Returns (#commands, stopped_early)."""
         frames = self.ring.latest(self.cfg.frames_per_turn)
@@ -2252,14 +2303,27 @@ class Brain:
         # (press #N / click #N / type #N "..." / focus #N) and the local
         # executor re-reads the live control before clicking its centre.
         if self.elements is None and not self.cfg.guide:
+            uia_t0 = time.monotonic()
+            uia_table = None
             try:
                 from .uia_win import element_table as _uia_element_table
 
-                uia_table = await asyncio.to_thread(_uia_element_table, frame, self.space)
+                # Explorer / large web pages can take 5-7s in a full UIA cache build.
+                # Never block a fast task longer than 2.0s on element enumeration.
+                uia_table = await asyncio.wait_for(
+                    self._run_uia_guarded(_uia_element_table, frame, self.space), timeout=2.0
+                )
             except Exception:
                 uia_table = None
             if uia_table is not None:
                 self.table = uia_table
+            # UIA runs after the screenshot was captured: if enumeration took a while,
+            # re-grab the newest frame so the model sees the CURRENT screen, not a stale one.
+            if time.monotonic() - uia_t0 > 0.4:
+                fresh = self.ring.newest()
+                if fresh is not None and fresh.seq != frame.seq:
+                    frames = [fresh]
+                    frame = fresh
         # A new turn: lines that move focus have run, and client_focus() reads
         # their time against the client's reports instead.
         self._client_stale = False
@@ -2318,6 +2382,13 @@ class Brain:
             guide=self.cfg.guide,
             app_notes=self.app_notes.for_app(self.notes_app()) if self.app_notes else None,
         )
+        if sys.platform == "win32":
+            try:
+                from .native_win import foreground_window_desc
+                fg_desc = foreground_window_desc()
+                parts["feedback"] = [f"Current foreground window: {fg_desc}"] + list(self.feedback)
+            except Exception:
+                pass
         context = build_context(**parts)
         # Private hints (the user's memory) and per-app notes reach the model but never the run log.
         logged = build_context(

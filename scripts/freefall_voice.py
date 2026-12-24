@@ -340,7 +340,7 @@ def save_dialog_mode(mode: str) -> str:
     return mode
 
 
-WAKE_WORD_SILENCE_MS = 1500  # wake-word mode endpoint pause: pause >1.5s -> execute
+WAKE_WORD_SILENCE_MS = 1000  # wake-word mode endpoint pause: pause >1s -> execute
 
 
 def load_wake_word() -> str:
@@ -361,7 +361,7 @@ def _wake_variants(wake_word: str) -> list[str]:
     out = [w]
     # Common ASR homophones for 小艺 so recognition slips still wake correctly
     if w == "小艺":
-        for hom in ("小易", "小依", "小一", "小亿", "小忆", "小宜", "笑艺", "小毅", "小义"):
+        for hom in ("小易", "小依", "小一", "小亿", "小忆", "小宜", "笑艺", "小毅", "小义", "小叶"):
             if hom not in out:
                 out.append(hom)
     return out
@@ -1793,7 +1793,7 @@ class Capsule:
                 for box, key, title, lines_txt in (
                     (DLG_OPT1_BOX, "handsfree", f"双击唤醒 · 叫「{wword}」连续对话", [
                         f"• 双击右 Ctrl 开启免提，每次指令开头必须说「{wword}」。",
-                        f"• 例：「{wword}帮我打开B站并搜索三体」，停顿超 1.5 秒执行。",
+                        f"• 例：「{wword}帮我打开B站并搜索三体」，停顿超 1 秒执行。",
                         f"• 不带「{wword}」的话一律不响应，也不会打断当前任务。",
                         "• 单击右 Ctrl 暂停/继续；双击右 Ctrl 关闭。",
                         f"• 唤醒词可在 dialog_mode.json 中改（交给 Agent 改）。",
@@ -3566,7 +3566,7 @@ def _instant_open_ok(target: str) -> bool:
         kind, res = native.resolve_open_target(target)
     except Exception:
         return False
-    if kind in ("url", "folder", "file"):
+    if kind in ("url", "folder", "file", "special"):
         return True
     if kind == "app":
         return res.startswith("ms-settings:") or pathlib.Path(res).exists()
@@ -3815,7 +3815,9 @@ class VoiceDaemon:
         self.hide_at = now + (12.0 if (state == "stopped" and self.goal) else 4.5)
         if self.handsfree and self.rec is not None and state in ("done", "stopped", "error"):
             self.hide_at = 0.0
-            self._resume_listen_at = now + 1.2
+            # Keep the result card (e.g. "已打开并切到前台：此电脑") visible for 3s
+            # before switching back to the listening prompt so the user can read it.
+            self._resume_listen_at = now + 3.0
 
     # ---- recording
     def _task_active(self) -> bool:
@@ -4549,8 +4551,15 @@ class VoiceDaemon:
                 return True
             if kind == "open":
                 self.ui(state="running", action=("打开 " + arg)[:20], step=1)
-                _instant_native().shell_open(arg)
-                self._terminal("done", ("好的，已打开 " + arg)[:28])
+                try:
+                    msg = _instant_native().shell_open(arg)
+                except Exception as exc:
+                    log(f"instant open failed ({arg}): {type(exc).__name__}: {exc}")
+                    beep(300, 140)
+                    self._terminal("error", f"没找到「{arg[:12]}」或打开失败")
+                    return True
+                log(f"instant open ok ({arg}): {msg[:120]}")
+                self._terminal("done", f"已打开并切到前台：{arg[:14]}" if ("FOREGROUND" in msg or "foreground" in msg) else ("好的，已打开 " + arg)[:28])
                 return True
             if kind == "window":
                 self.ui(state="running", action=("切换窗口 " + arg)[:20], step=1)
@@ -5437,7 +5446,8 @@ class VoiceDaemon:
                         and self.handsfree and self.rec is not None and not self._task_active()
                         and self.snap.get("state") in ("done", "stopped", "error")):
                     self._resume_listen_at = 0.0
-                    self.ui(state="listening", action="", progress="", step=0, final=None, t0=now_m)
+                    idle_tip = (f"待命 · 说「{self.wake_word} + 指令」唤醒" if self.dialog_mode == "handsfree" else "")
+                    self.ui(state="listening", action="", progress="", step=0, final=None, t0=now_m, reply=idle_tip)
                 if self.short_tap_deadline and time.monotonic() >= self.short_tap_deadline:
                     self.short_tap_deadline = 0.0
                     beep(300, 120)

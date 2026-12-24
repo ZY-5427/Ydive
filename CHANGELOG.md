@@ -1,5 +1,30 @@
 # Changelog
 
+## v20 (2026-12-24)
+
+- **Instant native open with forced foreground + zero duplicate windows**:
+  - `open "此电脑"` opens native This PC (`shell:MyComputerFolder`, drives view) and brings its
+    window to the FOREGROUND (`AttachThreadInput` + Alt-tap unlock); if already open, it switches
+    to the existing window instead of opening another one.
+  - All local `open` targets (folders, Notepad, browsers, singleton apps) now bring the resulting
+    window to the front, so apps never merely flash on the taskbar behind the current window.
+  - Singleton apps (Edge/Chrome/Firefox, WeChat, Notepad, Calculator, Task Manager, Explorer) focus
+    their existing window instead of spawning duplicates on repeated `open`.
+  - Fixed target resolution: App Paths registry lookup (Edge/Office no longer fail with rc=2),
+    WindowsApps/PATH lookup, and Start-Menu shortcut search now EXCLUDES `Startup` folders and
+    debug/uninstall links (previously "open Edge" matched `wa-edge-debug.lnk` in Startup).
+  - `Win+E` is rewritten to focus the existing Explorer window if already pressed within the same
+    task (Win+E on Windows 11 opens Home and spawns a new window on every press).
+  - UIA element scan capped at 2.0s with a cross-thread lock; screenshot is refreshed after any
+    slow UIA scan so the model never plans on a 5-7s stale frame. Current foreground window title
+    is added to each turn's context.
+  - Duplicate `open` in the same task focuses the already-open window instead of only denying.
+- **Wake-word mode responsiveness**:
+  - Endpoint pause shortened from 1.5s to **1.0s**; homophone variants include `小叶`; result
+    card stays visible 3s before returning to the listening prompt; local `open` failures report
+    a clear error toast.
+
+
 ## v19 (2026-12-23)
 
 - **Wake-word gating on hands-free continuous dialog (`小艺` by default, customizable)**:
