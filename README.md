@@ -2,9 +2,9 @@
 
 > 免费、本地可控、能挡住旁人插话的 Windows 中文语音桌面助手 —— 双击右 Ctrl 唤醒，喊一声「小艺」它才动手。
 
-![Ydive v19 演示：免提唤醒、一次双击精准打开、光标可见轨迹、声纹锁拦截旁人、「退下吧」语音退出](assets/demo.gif)
+![Ydive 演示：免提唤醒、一次双击精准打开、光标可见轨迹、声纹锁拦截旁人、「退下吧」语音退出](assets/demo.gif)
 
-[![Release v19](https://img.shields.io/badge/release-v19-0A84FF?style=flat-square)](https://github.com/ZY-5427/Ydive/releases/latest)
+[![Release v19](https://img.shields.io/badge/release-v20-0A84FF?style=flat-square)](https://github.com/ZY-5427/Ydive/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-00A4EF?style=flat-square&logo=windows)](#)
 [![License](https://img.shields.io/badge/license-MIT-30D158?style=flat-square)](LICENSE)
 
