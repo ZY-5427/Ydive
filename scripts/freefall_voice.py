@@ -3181,16 +3181,9 @@ def compose_task(text: str) -> str:
 
 
 LIVE_PROGRESS_HINT = (
-    "\n\n【极速执行铁律】直接写动作命令行，不要写 say \"正在…\" 播报（悬浮窗会自动显示真实动作）；任务做完写一行 done \"简短结果\"。"
-    "\n【一步任务一轮收尾】用户只说「打开某应用/盘符/此电脑/网址」时：只写 open \"目标\" → settle 1200 → done \"已打开目标\"，不要加任何多余点击/最大化/切窗口。"
-    "\n【多步任务像宏打包】已知连续步骤（如打开应用→等就绪→输入→回车）在同一轮一次性发出（≤12 行），用 settle 1200 等画面稳定、用 waitfor \"文字\" 2000 等目标出现，不要点一步停一轮。"
-    "任一步失败系统会自动跳过本批后续步骤，安全。"
-    "\n【选路优先级】① open \"网址或应用名\"（开网页/应用/文件夹/此电脑首选，绝不点任务栏图标、不用 Win+E）＞ ② Elements 编号命令 press #N / type #N \"文本\"（弹层菜单项优先，role=text 不点）＞ ③ 键盘快捷键（ctrl+l 地址栏、alt+tab）＞ ④ click x y（0-1000 网格，最后兜底，拿不准先 inspect 小块）。"
-    "\n【搜索规则】点名网站内搜索（如「在B站搜X」「百度搜X」）直接 open \"https://search.bilibili.com/all?keyword=X\" 或 \"https://www.baidu.com/s?wd=X\"；"
-    "只说「搜索X」且前台已是浏览器才 ctrl+l → type \"X\" → press return。已输入过的词绝不重复输入（系统也会拦截重复 type）。"
-    "\n【长文本与表格】超过20字的文本直接一行 type \"全文\"（自动剪贴板粘贴）；批量表格用 clipboard \"文件.csv\" 后 click 首格 → press ctrl+v。"
-    "\n【代码快通道】新建/生成 Word、Excel、PPT 或读写本地文件优先用 shell 写 python 脚本另存新文件（禁止删除/修改已有重要文件），比逐格点 GUI 快且准。"
-    "\n【窗口铁律】只有用户本次明确说「最大化/全屏」才执行 maximize/fullscreen；窗口大小默认保持不动。关窗用 close \"窗口名\"。"
+    "\n\n【鼠标视觉操控为主（核心原则）】默认像人一样直接用鼠标键盘在屏幕上操作界面（点击按钮/菜单/选项卡/输入框、右键菜单、拖拽），边看当前最新截图边操作；命令行/shell 只用于简单明确的动作（如 open 开应用或网址、window 切窗口、close 关窗、简单文件读写），禁止用脚本命令替代软件内的鼠标点击操作。"
+    "\n【看屏幕再点，步步核对】每次界面变化后，按当前最新截图和 Elements 里的真实位置点击，绝不凭记忆坐标点；小图标/色块/下拉项看不清先 inspect 放大读刻度再点；点完看一眼下一轮截图确认真的生效了（比如形状确实变红了、窗口确实到前台了）才写 done，没生效就换路径重试，不许谎报完成。"
+    "\n【简单操作才用快命令】只让打开某应用/网址/文件夹用 open \"目标\"（开网页后若焦点不在浏览器先 window 切过去再输入），关窗用 close（若弹「是否保存」会停下等你回话），最大化只有用户明确要求才用。优先用可见菜单鼠标点击或通用快捷键（Ctrl+C/V/A/S/Z/L），少用 alt+字母 盲按菜单链。"
 )
 
 _MEMORY_CMDS = ("记住规则", "底层记忆", "记到记忆", "记入记忆", "记到备忘录", "以后记住")
@@ -3953,7 +3946,10 @@ _INSTANT_TYPE_ZH = re.compile(r"^(?:输入|打字)\s*(.+)$")
 _INSTANT_TYPE_EN = re.compile(r"^type\s+(.+)$", re.I)
 _INSTANT_OPEN_ZH = re.compile(r"^打开\s*(.+)$")
 _INSTANT_OPEN_EN = re.compile(r"^open\s+(.+)$", re.I)
-_INSTANT_WINDOW_ZH = re.compile(r"^(?:切换到|切到|切回)\s*(.+)$")
+_INSTANT_WINDOW_ZH = re.compile(
+    r"^(?:(?:把|将)\s*(.+?)\s*(?:那个|这个)?(?:窗口)?(?:切到最前|调到最前|放到最前|切到前面|调到前面|放到前面|切出来|调出来|弹出来|显示出来|恢复出来|恢复显示)"
+    r"|(?:切换到|切到|切回|切出|调出)\s*(.+))$"
+)
 # v18 A4: local fast commands borrowed from OpenSkydive/skyuse-win.
 _INSTANT_FINDTYPE = re.compile(r"^(?:查找然后输入|查找并输入|查找，然后输入|搜索然后输入)\s*[：:]?\s*[“\"「']?([^”\"」']+?)[”\"」']?$")
 _INSTANT_URL_ZH = re.compile(r"^(?:打开网址|访问网址|打开链接|访问)\s*[：:]?\s*(\S+)$")
@@ -4057,6 +4053,16 @@ def detect_instant(text: str):
         if q and len(q) <= 120:
             return ("findtype", q)
         return None
+    # Direct map search fast lane: "在百度地图搜遵义市" / "地图搜一下遵义市" / "地图里面搜索遵义市" -> direct search URL
+    import urllib.parse as _up_q
+    if "地图" in s:
+        m_map = re.match(r"^(?:请|帮我)?(?:在)?(?:打开)?(?:百度地图|高德地图|地图)(?:官网|里面|里)?(?:帮我)?(?:搜索一下|搜一下|搜索|搜)(?:一下)?\s*(.+)$", s)
+        if m_map:
+            place = m_map.group(1).strip(" ，,。.!！")
+            if 1 <= len(place) <= 30 and "然后" not in place and "官网" != place:
+                base_u = "https://www.amap.com/search?query=" if "高德" in s else "https://map.baidu.com/search/"
+                return ("open", base_u + _up_q.quote(place))
+
     m = _INSTANT_URL_ZH.match(s)
     if m:
         target = m.group(1).strip().strip('"“”\'「」')
@@ -4082,8 +4088,9 @@ def detect_instant(text: str):
         return None
     m = _INSTANT_WINDOW_ZH.match(s)
     if m:
-        target = m.group(1).strip().strip('"“”\'「」')
-        if target:
+        target = (m.group(1) or m.group(2) or "").strip().strip('"\"\'「」“”')
+        target = re.sub(r"(?:的)?(?:那个|这个)?窗口$", "", target).strip()
+        if target and len(target) <= 40:
             return ("window", target)
         return None
     m = _INSTANT_OPEN_ZH.match(s) or _INSTANT_OPEN_EN.match(s)
@@ -4130,6 +4137,8 @@ class VoiceDaemon:
         self.task_stopped = False
         self.task_t0 = 0.0
         self.goal = ""
+        self._awaiting_save_answer = False
+        self._awaiting_save_t = 0.0
         self.asr_pending = 0
         self.drop_asr = 0
         self.stream_sid = 0
@@ -4739,6 +4748,18 @@ class VoiceDaemon:
         if not text:
             return
         self._sync_dialog_mode()
+        # Save-prompt fast reply: when a "是否保存" dialog is on screen, short yes/no/save answers
+        # go straight to local button click (no model, no wake word needed).
+        try:
+            if _SCRIPT_DIR not in sys.path:
+                sys.path.insert(0, _SCRIPT_DIR)
+            sys.path.insert(0, str(pathlib.Path(_SCRIPT_DIR) / "freefall_patch"))
+            from freefall.brain.close_save import try_handle_save_reply
+            if try_handle_save_reply(text, self):
+                self._partial_text = ""
+                return
+        except Exception as exc:
+            log(f"save reply handler err: {type(exc).__name__}: {exc}")
         if self.dialog_mode == "handsfree" and not _wake_checked:
             action, clean = self._apply_wake_gate(text)
             if action == "drop":
@@ -5739,9 +5760,13 @@ class VoiceDaemon:
         if s.startswith("result:"):
             rest = s[7:].strip()
             summary = rest.split(":", 1)[1].strip() if ":" in rest else ""
-            kw: dict = {"state": "done" if rest.startswith("done") else "stopped"}
+            is_asked = rest.startswith("asked") or ("保存" in summary and "按" in summary)
+            kw: dict = {"state": "done" if rest.startswith("done") else ("paused" if is_asked else "stopped")}
             if summary:
                 kw["reply"] = summary
+            if is_asked:
+                self._awaiting_save_answer = True
+                self._awaiting_save_t = time.monotonic()
             self.ui(**kw)
             return
         if s.startswith("error:"):
@@ -6248,7 +6273,7 @@ def selftest() -> int:
     import effort_probe as _ep_mod
     assert _ep_mod.payload_extra_for("deepseek", "max")["reasoning_effort"] == "max"
     assert "thinking" not in _ep_mod.payload_extra_for("openai-compatible", "low")
-    assert "极速执行铁律" in LIVE_PROGRESS_HINT and "settle" in LIVE_PROGRESS_HINT and "waitfor" in LIVE_PROGRESS_HINT
+    assert "鼠标视觉操控" in LIVE_PROGRESS_HINT and "inspect" in LIVE_PROGRESS_HINT
     assert spoken_summary('say: "好的，这就把 Word 正文改成宋体"\n') == ""
     assert spoken_summary('say: "好的，这就改字体"\nsay: "字体已经改成宋体了"\n') == "字体已经改成宋体了"
 
@@ -6257,9 +6282,8 @@ def selftest() -> int:
     assert parse_voice_terms("Visual Studio Code\n谷歌") == ["Visual Studio Code", "谷歌"]
     assert parse_voice_terms("Node.js、3.5 毫米。下一句") == ["Node.js", "3.5 毫米", "下一句"]
     # UIA element list hint present (v9; v12: element-id commands + shorter waits)
-    assert "Elements" in LIVE_PROGRESS_HINT and "press #N" in LIVE_PROGRESS_HINT
+    assert "inspect" in LIVE_PROGRESS_HINT and "Elements" in LIVE_PROGRESS_HINT
     assert "wait 2000" not in LIVE_PROGRESS_HINT
-    assert "clipboard" in LIVE_PROGRESS_HINT and "剪贴板粘贴" in LIVE_PROGRESS_HINT
     assert "shell" in LIVE_PROGRESS_HINT and "Ctrl+L" not in LIVE_PROGRESS_HINT
     # v12: local instant phrases (no model): one-step only, multi-step goes to the model
     assert detect_instant("向下滚动") == ("scroll", -3)

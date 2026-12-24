@@ -76,6 +76,7 @@ VERBS = {
     "materials",
     "settle",
     "waitfor",
+    "office",
 } | INK_VERBS
 VERB_ALIASES = {
     "doubleclick": "double",
@@ -119,7 +120,7 @@ COORD_VERBS = POINTER | {"point_at", "circle", "arrow", "highlight", "copy"}
 # refused in code (brain and client), so a verb added later is refused until
 # it is listed here.
 GUIDE_VERBS = {"say", "done", "note", "task", "wait", "inspect"} | SHOW_VERBS
-STRING_VERBS = {"type", "say", "done", "note", "point", "open", "close", "maximize", "restore", "clipboard", "window", "shell", "materials", "waitfor"}
+STRING_VERBS = {"type", "say", "done", "note", "point", "open", "close", "maximize", "restore", "clipboard", "window", "shell", "materials", "waitfor", "office"}
 WEB_ACTIONS = {"open", "sync", "click", "fill", "select", "read", "extract", "close"}
 MAX_WAIT_MS = 10_000
 MAX_SHELL_CHARS = 2000  # local patch (v15): one guarded shell/code command line
@@ -391,6 +392,8 @@ def parse_line(
         return None
     verb = m.group(1).lower()
     rest = m.group(2).strip()
+    if m.group(1) in ("Wait", "Let", "Actually", "Hmm", "But", "So", "Now", "The", "Let's"):
+        return None
     verb_raw = verb
     verb = VERB_ALIASES.get(verb, verb)
     if verb not in VERBS:
@@ -608,6 +611,9 @@ def parse_line(
         return Command(verb, {"key": key, "modifier": key in MODIFIERS}, raw, index)
 
     if verb == "wait":
+        rest_probe = rest.strip().strip('"').strip("'")
+        if not re.fullmatch(r"\d+", rest_probe):
+            return None  # inner monologue ("Wait — ..."), treat as prose (never batch-abort)
         v = _nums(tokens, 1)
         if v is None:
             return bad("wait needs MS")

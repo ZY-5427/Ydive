@@ -1,5 +1,5 @@
 # Freefall user config (installed to ~/.config/freefall/config.toml if not already present)
-# Planner: DeepSeek vision flash; decider: local offline rules; compact token budget for fast batches
+# Planner: DeepSeek vision flash; decider: local offline rules; compact token budget
 provider = "deepseek:deepseek-flash"
 decider = "local"
 max_tokens = 16000

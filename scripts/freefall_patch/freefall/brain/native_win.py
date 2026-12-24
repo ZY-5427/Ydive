@@ -314,13 +314,23 @@ def focus_window(name: str, dry_run: bool = False) -> str:
     if sys.platform != "win32":
         raise RuntimeError("window focus is only implemented on Windows")
     found = _find_window(name)
+    # Pronoun / generic fallback ("刚才那个文件夹", "刚才的窗口"): focus an already-open Explorer or recent app window
+    if found is None and any(k in (name or "") for k in ("刚才", "上次", "那个", "之前")):
+        cand_w = _visible_top_windows()
+        exps = [(h, t) for (h, t, ex) in cand_w if ex == "explorer"]
+        if exps:
+            found = {"hwnd": exps[-1][0], "title": exps[-1][1], "exe": "explorer", "pid": 0}
     if found is None:
         raise ValueError(f'no visible window matching "{name}"')
     label = f'"{found["title"]}" ({found["exe"] or "?"}, pid {found["pid"]})'
     if dry_run:
         return f"dry run: would focus window {label}"
     hwnd = found["hwnd"]
-    _force_foreground(hwnd)
+    for _try_fg in range(4):
+        _force_foreground(hwnd)
+        if _user32.GetForegroundWindow() == hwnd:
+            break
+        time.sleep(0.25)
     return f"focused window {label} (foreground={_user32.GetForegroundWindow() == hwnd})"
 
 
@@ -726,6 +736,25 @@ def shell_open(target: str, dry_run: bool = False) -> str:
     if dry_run:
         return f'dry run: would open {kind}: "{res}"'
 
+    # Universal fuzzy pre-check: if user gave a descriptive target that matches an ALREADY-OPEN window
+    # (e.g. "任务栏的植物大战僵尸", "C盘植物大战僵尸", "刚才那个文档"), focus that existing window instead of
+    # spawning a duplicate OR accidentally opening C:\ root!
+    try:
+        from .focus_track import find_matching_open_window, ensure_focus_for_input
+        raw_target_t = (target or "").strip()
+        is_pure_drive_root = bool(re.fullmatch(r"(?:我的|此电脑的?)?\s*[a-zA-Z]\s*(?:盘|:|：)", raw_target_t))
+        if not is_pure_drive_root:
+            match_w = find_matching_open_window(raw_target_t, min_score=70)
+            if match_w:
+                hwnd_m = int(match_w["hwnd"])
+                # Do not hijack the taskbar itself or tiny windows; _force_foreground restores minimized ones
+                _force_foreground(hwnd_m)
+                ok_f, _msg_f = ensure_focus_for_input(hwnd_m, is_browser_target=(match_w.get("exe") in ("msedge", "chrome", "firefox")), timeout_s=1.5)
+                if ok_f:
+                    return f'focused ALREADY-OPEN matching window "{match_w["title"]}" to the FOREGROUND (matched user description {target!r}; did NOT open a new window or C:\\)'
+    except Exception:
+        pass
+
     # --- Special folders: This PC, Recycle Bin, Control Panel, Desktop/Downloads/Documents ---
     if kind == "special" or (kind == "folder" and os.path.isdir(res)):
         is_this_pc = res.lower() == "shell:mycomputerfolder"
@@ -741,9 +770,10 @@ def shell_open(target: str, dry_run: bool = False) -> str:
             existing = [(h, t) for h, t in before_exp.items() if _is_drive_root_title(t, drive_letter)]
         else:
             want_t = os.path.basename(os.path.normpath(res)).lower()
+            norm_res_low = os.path.normpath(res).lower()
             existing = [
                 (h, t) for h, t in before_exp.items()
-                if t.lower() == want_t or t.lower().endswith(" - " + want_t)
+                if (len(want_t) >= 2 and (want_t in t.lower() or norm_res_low in t.lower())) or t.lower().endswith(" - " + want_t)
             ]
         if existing:
             t = _bring_any_to_front(existing)
@@ -764,7 +794,10 @@ def shell_open(target: str, dry_run: bool = False) -> str:
                 news = [(h, t) for h, t in cur.items() if h not in before_exp and _is_drive_root_title(t, drive_letter)]
             else:
                 want_t = os.path.basename(os.path.normpath(res)).lower()
-                news = [(h, t) for h, t in cur.items() if h not in before_exp and want_t in t.lower()]
+                news = [(h, t) for h, t in cur.items() if h not in before_exp and (want_t in t.lower() or len(want_t) < 2)]
+                # Fallback after 1.2s: ANY brand-new CabinetWClass Explorer window that wasn't open before
+                if not news and _ > 12:
+                    news = [(h, t) for h, t in cur.items() if h not in before_exp]
             if news:
                 found_t = _bring_any_to_front(news)
                 break
@@ -853,21 +886,32 @@ def shell_open(target: str, dry_run: bool = False) -> str:
     for wn_list in (_SINGLETON_SWITCH_APPS.get(low, ()),):
         exe_stems_hint.update(w.lower().removesuffix(".exe") for w in wn_list)
 
-    # URL opens: bring the browser window to front too so user sees the page (unless user explicitly wants background)
+    # URL opens: bring browser window to front and VERIFY GetForegroundWindow actually switched.
     if kind == "url":
-        time.sleep(0.6)
-        try:
-            bws = [(h, t) for (h, t, ex) in _visible_top_windows()
-                   if ex in ("msedge", "chrome", "firefox", "browser") and h not in pre_hwnds]
-            if not bws:
-                # Or a browser that navigated an existing window (same hwnd as pre_hwnds) — find visible browser
-                bws = [(h, t) for (h, t, ex) in _visible_top_windows()
-                       if ex in ("msedge", "chrome", "firefox") and any(k in t for k in ("哔哩", "bilibili", "http", "百度", "bing", "google")) or ex in ("msedge", "chrome")]
-            if bws:
-                _bring_any_to_front(bws)
-        except Exception:
-            pass
-        return f'opened URL in default browser and brought browser to FOREGROUND: "{res}"'
+        browser_hwnd = None
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            time.sleep(0.25)
+            try:
+                bws = [(h, t) for (h, t, ex) in _visible_top_windows() if ex in ("msedge", "chrome", "firefox", "360se", "360chrome")]
+                if bws:
+                    # Prefer a newly created browser window; else the most recently active existing browser window (first in Z-order)
+                    new_bws = [(h, t) for (h, t) in bws if h not in pre_hwnds]
+                    browser_hwnd = (new_bws[0] if new_bws else bws[0])[0]
+                    _force_foreground(browser_hwnd)
+                    time.sleep(0.2)
+                    if int(_user32.GetForegroundWindow() or 0) == int(browser_hwnd):
+                        return (
+                            f'BROWSER_VERIFIED_FOREGROUND: opened "{res}" in browser and VERIFIED browser window '
+                            f'(hwnd={browser_hwnd}) IS NOW THE FOREGROUND WINDOW. You can safely type now.'
+                        )
+            except Exception:
+                pass
+        return (
+            f'WARNING: URL "{res}" was handed to default browser, but foreground window is STILL '
+            f'{_title(int(_user32.GetForegroundWindow() or 0))!r} (not browser)! Before typing anything, run `window "Edge"` (or Edge/Chrome title) '
+            f'to bring browser to front and verify FOREGROUND NOW shows browser.'
+        )
 
     # For apps / files / folders opened via .lnk or custom handlers: poll up to 5s for a new visible window and force front
     found_t_app = None

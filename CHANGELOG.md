@@ -1,5 +1,35 @@
 # Changelog
 
+## v20 — Revision 3: Mouse-First Visual Grounding & Stability (2026-12-24 late night)
+
+- **Core principle: Mouse & Vision first, command line only for simple actions**:
+  - Removed promotion of Office COM scripts in the planner prompt (`office` tool verbs from local automation are not advertised for normal GUI tasks). Default interaction is direct mouse & keyboard on the real UI (click, right-click context menus, dropdown items, colour swatches), observing the latest screenshot after every UI change.
+  - Simple local commands remain: `open` (apps/URLs/folders), `window` (focus already-open windows via Win32), `close` (with save-prompt user confirmation), and simple file read/write shell.
+
+- **Removed self-defeating click guards that blocked normal mouse behaviour**:
+  - Completely removed cross-turn "same-spot click ban" and corrected stuck-detection so lines skipped by guards never count toward the stuck-repeat streak (previously prevented retrying missed colour swatches and killed tasks as `stuck`).
+  - Separated left-click vs right-click tracking (`_click_sig` includes mouse button; right-click context menus never blocked by left-click history). `ineffective_click` guard only triggers after 3 consecutive identical no-change clicks.
+  - Removed the buggy taskbar-click guard that matched system prompt text and blocked normal clicks.
+  - Pure observation/completion lines (`inspect`, `settle`, `say`, `done`) are NEVER blocked by batch failure barriers or parse-time rejections — the planner can always zoom & look to recover.
+
+- **Universal menu / colour-palette & small-target rules**:
+  - Core prompt teaches real GUI menu flow: `menuitem "填充 红色"` only shows the last-used colour (palette not open yet); click the dropdown label part to open palette, STOP that turn, read the next screenshot of swatches, click the target swatch, verify colour change before `done`. Never press `escape` to close a palette just opened (backed by an 8s Escape-after-palette guard in `loop.py`).
+
+- **Universal focus-tracked keyboard safety & fuzzy window matching (`focus_track.py`)**:
+  - Tracks the expected target window after `open`/`window`; before `type`/`Return` verifies focus is on that target (or browser class), auto-restores focus if it wandered, and REFUSES blind keyboard input into wrong apps (e.g. chat boxes) if target cannot be focused.
+  - Focuses browser address bar first when typing in a browser with no text field focused (prevents site hotkey triggers).
+  - Universal token-based fuzzy window matching strips filler words & drive prefixes (`C盘`, `我的`, `任务栏`) so spoken descriptions like "任务栏的C盘植物大战僵尸" match the existing open folder/app window instead of opening a new C:\ window.
+
+- **Foreground display by default (core behaviour)**:
+  - Universal foreground bringer in `shell_open` for .lnk/.exe/UWP apps & URLs with `GetForegroundWindow()` verification; prompt rule: always bring results to front unless user explicitly asks for background operation.
+
+- **Save-prompt user consent (`close_save.py`)**:
+  - Closing document apps (Office/WPS/Notepad) uses graceful WM_CLOSE. If a "是否保存" dialog appears, NEVER auto-clicks Save/Don't Save — pauses run (`status: asked`) and asks user. User's spoken reply 保存/是 or 不保存/否 is handled locally via UIA button click (0 model latency).
+
+- **UI & install polish carried forward**:
+  - Panel overflow fixed (all settings/history frames uniformly `SETTINGS_W = 440`); compact main card `400x142`; draggable grip bar between 设置 and 取消 with resolution/DPI-proportional position memory in `hud_state.json`.
+  - Default dialog mode = hold Right Ctrl (`ptt`); live API thinking-effort auto-probe (`effort_probe.py`) shows only supported levels per endpoint; protocol field editable for custom endpoints.
+
 ## v20 — Revision 2 (2026-12-24 night)
 
 - **Thinking effort per provider + live API capability auto-detection (`effort_probe.py`)**:

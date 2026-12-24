@@ -448,7 +448,38 @@ def _uia_tree_has_text(root_ctrl, nl: str, max_nodes: int = 260) -> tuple[bool, 
 
 
 
+
+def _read_office_selection_info() -> str:
+    """Read-only Office selection summary (never selects/deselects/closes anything)."""
+    try:
+        import subprocess as _sp, json as _js, os as _os
+        ps = (
+            "$app = $null; "
+            "foreach ($p in @('PowerPoint.Application','Word.Application','Excel.Application')) { "
+            "  try { $app = [Runtime.InteropServices.Marshal]::GetActiveObject($p); if ($app) { break } } catch {} }; "
+            "if (-not $app) { exit 0 }; "
+            "try { "
+            "  if ($null -ne $app.ActivePresentation) { $s = $app.ActiveWindow.Selection; $n = 0; try { $n = [int]$s.ShapeRange.Count } catch {}; "
+            "    Write-Output (\"PowerPoint shapes selected = \" + $n + \"; slide index = \" + $app.ActiveWindow.View.Slide.SlideIndex + \"\") } "
+            "  elseif ($null -ne $app.ActiveWorkbook) { $r = $app.Selection.Address(); Write-Output (\"Excel selected range = \" + $r) } "
+            "  elseif ($null -ne $app.ActiveDocument) { $t = $app.Selection.Text; Write-Output (\"Word selected text length = \" + $t.Length) } "
+            "} catch {}"
+        )
+        r = _sp.run(["powershell", "-NoProfile", "-STA", "-WindowStyle", "Hidden", "-Command", ps],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=0.35,
+                    creationflags=getattr(_sp, "CREATE_NO_WINDOW", 0x08000000))
+        out = (r.stdout or "").strip()
+        if not out:
+            return ""
+        if "selected = 0" in out:
+            return out + " — NO shapes are currently selected! To select/move/align shapes use `office select_ppt ...` or `office` commands (do NOT double-click or use blind Alt menus)."
+        return out + " — shapes ARE selected. Preserve this selection: do NOT click elsewhere or press blind ribbon shortcuts; use `office` commands which keep selection intact."
+    except Exception:
+        return ""
+
+
 class Brain:
+
     # A mutating line, or a line a `point` returns, that is denied, declined
     # or fails stops the run (public #296): the lines after it were planned
     # on it having run, and a failed `open` would leave queued typing aimed
@@ -625,7 +656,8 @@ class Brain:
             cy = int(float(el.get("y", 0)) + float(el.get("h", 0)) / 2)
             return f"el:{el.get('role')}:{el.get('title') or el.get('name')}:{cx // 20}:{cy // 20}"
         if "x" in a and "y" in a:
-            return f"pt:{round(float(a['x']) / 24)}:{round(float(a['y']) / 24)}"
+            btn = str(a.get("button") or "left").lower()
+            return f"pt:{btn}:{round(float(a['x']) / 24)}:{round(float(a['y']) / 24)}"
         return None
 
     # ------------------------------------------------------------------ utils
@@ -1618,6 +1650,34 @@ class Brain:
                     self._finish_timing(timing)
                     return
                 self._last_f11_t = now_m
+        if cmd.verb in ("settle", "wait", "inspect", "office", "open"):
+            self._blind_menu_chain = None
+        if cmd.verb == "press":
+            kl_chain = [("alt" if k in ("alt", "option") else k.lower()) for k in (cmd.args.get("keys") or ())]
+            if "alt" in kl_chain:
+                # Pressing Alt starts ribbon KeyTips: following letters depend on which ribbon tab opened.
+                # Allow the Alt combination itself ONCE, then require observation before chaining more letters.
+                self._blind_menu_chain = "+".join(kl_chain)
+            elif getattr(self, "_blind_menu_chain", None) and re.search(r"菜单|快捷键|alt\+", str(getattr(self, "task", "") or "")) is None:
+                # Blind chain letter after alt+... without user explicitly asking for a shortcut sequence -> skip benignly
+                if not (self._blind_menu_chain and self._blind_menu_chain.startswith("ctrl+") and kl_chain[0] in ("c", "v", "a", "s", "z", "x")):
+                    self._not_run(cmd)
+                    if assessment is not None:
+                        assessment.cancel()
+                    timing.dispatched_t = self.clock.now()
+                    timing.extra["verdict"] = "allow"
+                    timing.extra["benign_click_skip"] = True
+                    msg = (
+                        f"Blind menu-key chain skipped: you pressed `{self._blind_menu_chain}` and immediately queued `{cmd.as_written}` WITHOUT looking at the screen. "
+                        "Menu positions/KeyTips depend on the CURRENT active ribbon tab and selection. Pressing blind keys can also cancel multi-selection! "
+                        "Look at the current screenshot / Elements NOW (issue `settle 300` or `inspect` or use native `office` commands) before the next action. Do NOT write `done` until you verify the effect."
+                    )
+                    self.feedback.append(msg)
+                    self.confirmed.append(f"{cmd.as_written} (skipped: blind menu chain needs observation)")
+                    self.print(f"  SKIPPED {cmd.raw}: observe screen after menu shortcut first")
+                    self._finish_timing(timing)
+                    return
+
         if cmd.verb == "settle":
             if assessment is not None:
                 assessment.cancel()
@@ -1632,6 +1692,34 @@ class Brain:
                 timing.extra["waitfor_timeout_ms"] = int(cmd.args["timeout_ms"])
             await self._do_waitfor(str(cmd.args.get("text") or ""), timing)
             return
+        # Prevent self-defeating "open dropdown menu -> immediately press Escape closing it" pattern
+        # (common in PPT color palettes: model clicks 填充 to open palette, then writes press escape which closes palette!).
+        if cmd.verb == "press" and sys.platform == "win32" and "escape" in [k.lower() for k in (cmd.args.get("keys") or ())]:
+            now_esc = time.monotonic()
+            recent_menu_act = any(kw in str(cmd_txt) for cmd_txt in self.confirmed[-4:]
+                                  for kw in ("填充", "颜色", "fill", "Fill", "菜单", "in open menu", "in open popover", "样式", "边框"))
+            task_asks_esc = bool(re.search(r"退出|关闭弹窗|取消|按Esc|按 esc", str(getattr(self, "task", "") or ""), re.I))
+            if not task_asks_esc and getattr(self, "_color_palette_clicked_t", 0) > 0 and now_esc - getattr(self, "_color_palette_clicked_t", 0) < 8.0:
+                self._not_run(cmd)
+                if assessment is not None:
+                    assessment.cancel()
+                timing.dispatched_t = now_esc
+                timing.extra["verdict"] = "allow"
+                timing.extra["benign_click_skip"] = True
+                msg = "ESC BLOCKED: You just opened a menu / colour palette dropdown — pressing Escape would CLOSE it before selecting! Do NOT press Escape now; look at the colour palette / submenu on screen and click the desired colour item (e.g. the RED swatch) directly."
+                self.feedback.append(msg)
+                self.confirmed.append(f"{cmd.as_written} (skipped: would close open palette)")
+                self.print(f"  SKIPPED {cmd.raw}: palette/menu open, do not press Escape")
+                self._finish_timing(timing)
+                return
+        if cmd.verb in ("press", "click", "el_press", "double") and sys.platform == "win32":
+            # Mark timestamp when interacting with colour/menu dropdowns (color palette items)
+            _c_lbl = " ".join(f.get("title", "") for f in (self.confirmed and [] or []))
+            # Check via cmd args element or coordinate
+            _el_t = str((cmd.args.get("element") or {}).get("title", "")) if isinstance(cmd.args.get("element"), dict) else ""
+            if any(w in _el_t for w in ("填充", "颜色", "样式", "边框", "Fill", "Color")) or (cmd.verb == "el_press") and isinstance(cmd.args.get("element"), dict) and str(cmd.args.get("element", {}).get("layer", "")) in ("menu", "popover"):
+                self._color_palette_clicked_t = time.monotonic()
+
         if self.refuses(cmd):
             self._refuse(cmd, timing, assessment)
             return
@@ -1682,25 +1770,19 @@ class Brain:
                     return
                 self._taskbar_clicks[slot] = now_tb
 
-        # Hard anti-spam (independent of ring.changes / animations):
-        # (a) max ONE click per coarse 32-px cell within a single turn;
-        # (b) max 2 clicks within the same 48x48 screen area over a 10-second window.
+        # Light anti-spam: ONLY prevent exact duplicate click lines queued inside the SAME reply batch
+        # (e.g. two identical `click 174 250` lines back-to-back in one model response). Across turns the model
+        # is trusted to look at the new screenshot and click normally (re-clicking buttons, retrying missed clicks, etc.).
         if cmd.verb in ("click", "double", "el_press", "el_double"):
-            now_m = time.monotonic()
             cell = self._click_sig(cmd)
-            if cell and cell in self._turn_click_boxes:
-                await self._reject_repeat_click(cmd, timing, assessment, "same spot already clicked in THIS turn; do not click it twice in one batch")
+            cell_btn = (cell, str(cmd.args.get("button") or "left").lower()) if cell else None
+            if cell_btn and cell_btn in self._turn_click_boxes:
+                await self._reject_repeat_click(cmd, timing, assessment,
+                    "Duplicate identical click line inside the SAME reply batch — you only need to click it ONCE per batch. Check the screenshot next turn before clicking again if needed.")
                 return
-            if cell:
-                self._turn_click_boxes.append(cell)
-            # Resolve approximate shot coords for cross-turn window
-            px_c, py_c = self._approx_click_xy(cmd, frame)
-            self._recent_click_pts = [p for p in self._recent_click_pts if now_m - p[0] <= 10.0]
-            near_hits = sum(1 for (_t, px, py) in self._recent_click_pts
-                            if px is not None and abs(px - px_c) <= 0.028 * frame.width and abs(py - py_c) <= 0.05 * frame.height)
-            if near_hits >= 2 and cmd.verb != "double" and not (getattr(self, "_turn_has_dbl", None) is cmd):
-                await self._reject_repeat_click(cmd, timing, assessment, f"this spot ({px_c:.0f},{py_c:.0f}) has ALREADY been clicked {near_hits} times in the last 10s. Stop clicking here: pick a different #N control, use close '窗口名' for closing windows, or use keyboard.")
-                return
+            if cell_btn:
+                self._turn_click_boxes.append(cell_btn)
+
         if click_sig:
             sig = click_sig
             changes_now = getattr(self.ring, "changes", None)
@@ -1710,6 +1792,7 @@ class Brain:
                 and self._last_ineff_changes is not None
                 and changes_now is not None
                 and changes_now <= self._last_ineff_changes
+                and getattr(self, "_ineff_streak", 0) >= 2  # allow normal 1-2 retries; block only 3rd+ rapid identical dead clicks
             ):
                 self._not_run(cmd)
                 if assessment is not None:
@@ -1718,6 +1801,7 @@ class Brain:
                 timing.dispatched_t = self.clock.now()
                 timing.extra["verdict"] = "deny"
                 timing.extra["ineffective_click"] = True
+                self._ineff_streak = int(getattr(self, "_ineff_streak", 0)) + 1
                 msg = self._last_ineff_msg or (
                     "That exact click did not change the screen. Do not click the same spot again: "
                     "re-read the screenshot, pick a different target/control, or use keyboard/accessibility."
@@ -1753,6 +1837,26 @@ class Brain:
                 assessment.cancel()
             self._clipboard(cmd, timing)
             return
+        if cmd.verb == "office":
+            # Local patch (v20 rev2): deterministic Office COM automation (PPT shapes/sizes, Word text/tables, Excel cells)
+            # Never quits Office apps; never closes documents. For closing apps use close "窗口名".
+            if assessment is not None:
+                assessment.cancel()
+            from .office_win import run_office_op, parse_office_args
+
+            def _do_office():
+                cfg_o = parse_office_args(cmd.args.get("text", ""))
+                if self.cfg.dry_run:
+                    return f'dry run: would run office COM op {cfg_o.get("op")} {cfg_o.get("w", "")}x{cfg_o.get("h", "")}'
+                return run_office_op(cfg_o)
+
+            self._fast_action(cmd, timing, _do_office)
+            if timing.extra.get("error"):
+                # Keep the error out of raw timing dict fields but give planner a STRONG honest warning so it never claims success falsely.
+                err_txt = str(timing.extra.get("error") or "office failed")
+                self.feedback.append(f"OFFICE OPERATION FAILED — DO NOT WRITE done claiming success: {err_txt[:220]}. Explain or try another method, or ask user if blocked.")
+                timing.extra["verdict"] = "allow"
+            return
         if cmd.verb == "shell":
             # Local patch (v15): guarded local shell/code fast lane (no input
             # posted, no gate/executor involved; destructive commands refused).
@@ -1780,14 +1884,21 @@ class Brain:
             self._fast_action(cmd, timing, fn)
             return
         if cmd.verb == "close" and sys.platform == "win32":
-            # Local patch: close a window with WM_CLOSE (same as top-right X, no shortcut block)
+            # Safe close: graceful WM_CLOSE + NEVER click Save/Don't Save prompts ourselves.
+            # If a save dialog appears, return SAVE_PROMPT_PENDING so planner stops & asks user.
             if assessment is not None:
                 assessment.cancel()
-            from .native_win import close_window
+            from .close_save import close_app_with_save_guard
 
             self._fast_action(
-                cmd, timing, lambda: close_window(cmd.args["text"], dry_run=bool(self.cfg.dry_run))
+                cmd, timing, lambda: close_app_with_save_guard(cmd.args["text"]) if not self.cfg.dry_run else __import__("freefall.brain.native_win", fromlist=["close_window"]).close_window(cmd.args["text"], dry_run=True)
             )
+            # Check last confirmed message for SAVE_PROMPT_PENDING: signal brain to pause immediately for user reply
+            if self.confirmed and "SAVE_PROMPT_PENDING" in self.confirmed[-1]:
+                self.feedback.clear()
+                self.feedback.append(self.confirmed[-1])
+                # Allow model 1 tiny turn only to emit say + stop (handled via prompt); also auto-mark flag
+                self._save_prompt_pending = True
             return
         if cmd.verb == "open":
             # Hard dedup: never fire the exact same `open` twice in one task — a second open
@@ -1934,17 +2045,21 @@ class Brain:
         else:
             if cmd.verb in ("type", "el_type") and sys.platform == "win32" and not self.cfg.dry_run:
                 t_txt = str(cmd.args.get("text") or "")
-                # Same text typed into the same target twice in short window -> skip (prevent "三体三体")
+                is_meaningful = len(t_txt.strip()) >= 4 and not re.fullmatch(r"[\d.\s\-]+", t_txt.strip())
                 now_t = time.monotonic()
-                dedup_key = (cmd.args.get("element", {}).get("title", "") if isinstance(cmd.args.get("element"), dict) else "focused", t_txt)
+                el_title = (cmd.args.get("element", {}).get("title", "") if isinstance(cmd.args.get("element"), dict) else "focused")
+                dedup_key = (el_title, t_txt)
                 last_tt = getattr(self, "_last_type_guard", {})
                 prev_hit = last_tt.get(dedup_key, 0.0)
-                if t_txt and now_t - prev_hit < 20.0 and not re.search(r"追加|接着输入|再加|继续输入", str(getattr(self, "task", ""))):
+                if is_meaningful and t_txt and now_t - prev_hit < 20.0 and not re.search(r"追加|接着输入|再加|继续输入", str(getattr(self, "task", ""))):
                     self._not_run(cmd)
                     msg = (
                         f'Skipped duplicate type of {t_txt!r}: you ALREADY typed this exact text within the last 20s. '
                         "Do NOT type it again; verify via FOREGROUND NOW / screenshot or proceed to next step."
                     )
+                    timing.dispatched_t = self.clock.now()
+                    timing.extra["verdict"] = "allow"
+                    timing.extra["benign_click_skip"] = True
                     self.feedback.append(msg)
                     self.confirmed.append(f"{cmd.as_written} (skipped: duplicate type)")
                     self.print(f"  SKIPPED {cmd.raw}: already typed same text recently")
@@ -1952,13 +2067,11 @@ class Brain:
                     return
                 last_tt[dedup_key] = now_t
                 self._last_type_guard = last_tt
-                # Select all existing text in the focused input before typing so re-typing replaces
-                # instead of appending ("三体" -> "三体三体").
-                from ..act.events import plan_events as _plan_ev
-                from ..act.mapping import Mapping as _Map
-                from copy import deepcopy as _dc
                 if cmd.verb == "el_type":
                     try:
+                        from ..act.events import plan_events as _plan_ev
+                        from ..act.mapping import Mapping as _Map
+                        from copy import deepcopy as _dc
                         sel_all = _plan_ev(Command("press", {"keys": ["ctrl", "a"]}, "press ctrl+a", 0), _Map.for_frame(frame), _dc(self.executor.held))
                         res_ev = ExecResult(cmd)
                         res_ev.events = sel_all
@@ -1966,6 +2079,43 @@ class Brain:
                         await asyncio.sleep(0.05)
                     except Exception:
                         pass
+            # UNIVERSAL KEYBOARD INPUT FOCUS PROTECTION (applies to EVERY app, no site list):
+            if cmd.verb in ("type", "press") and sys.platform == "win32" and not self.cfg.dry_run:
+                _exp_hwnd = getattr(self, "_expected_input_hwnd", 0) or 0
+                _exp_brw = bool(getattr(self, "_expected_is_browser", False))
+                _do_check_kb = (cmd.verb == "type") or (cmd.verb == "press" and "return" in (cmd.args.get("keys") or ()) and _exp_hwnd)
+                if _exp_hwnd and _do_check_kb:
+                    try:
+                        from .focus_track import foreground_hwnd as _fgh, ensure_focus_for_input, browser_has_text_focus
+                        if _fgh() != _exp_hwnd:
+                            ok_f, f_msg = ensure_focus_for_input(_exp_hwnd, is_browser_target=_exp_brw, timeout_s=1.6)
+                            if not ok_f:
+                                self._not_run(cmd)
+                                if assessment is not None:
+                                    assessment.cancel()
+                                timing.dispatched_t = self.clock.now()
+                                timing.extra["verdict"] = "allow"
+                                timing.extra["benign_click_skip"] = True
+                                timing.extra["focus_blocked_input"] = True
+                                self.feedback.append(f"FOCUS SAFETY STOP: {f_msg}")
+                                self.confirmed.append(f"{cmd.as_written} (blocked: focus mismatch)")
+                                self.print(f"  SKIPPED {cmd.raw}: focus mismatch, refused blind keyboard input")
+                                self._finish_timing(timing)
+                                return
+                            self.feedback.append(f_msg + "，现已正常输入。")
+                        if cmd.verb == "type" and _exp_brw and not browser_has_text_focus():
+                            from ..act.events import plan_events as _pe_kb
+                            from ..act.mapping import Mapping as _Mp_kb
+                            from copy import deepcopy as _dc_kb
+                            ev_cl = _pe_kb(Command("press", {"keys": ["ctrl", "l"]}, "press ctrl+l", 0), _Mp_kb.for_frame(frame), _dc_kb(self.executor.held))
+                            r_cl = ExecResult(cmd)
+                            r_cl.events = ev_cl
+                            await self.executor._post_events(r_cl)
+                            await asyncio.sleep(0.12)
+                            self.feedback.append("Focus was not in an input field -> focused browser address bar (Ctrl+L) first so text never triggers site hotkeys.")
+                    except Exception:
+                        pass
+
             res = await self.executor.execute(
                 replace(cmd, args={**cmd.args, "ax_only": True}) if verdict.fast else cmd, frame
             )
@@ -2025,10 +2175,13 @@ class Brain:
                 if cmd.verb in ("click", "double", "el_press", "el_double"):
                     _px, _py = self._approx_click_xy(cmd, frame)
                     self._recent_click_pts.append((time.monotonic(), _px, _py))
+                if cmd.verb == "click" and str(cmd.args.get("button") or "left").lower() == "right":
+                    self._last_context_menu_t = time.monotonic()
                 # v18 fixed (B9): only arm the same-click guard after the input
                 # actually posted successfully; failed/stale clicks leave no
                 # baseline that could block a later valid attempt.
                 if click_sig and changes0 is not None:
+                    self._ineff_streak = (int(getattr(self, '_ineff_streak', 0)) if getattr(self, '_last_ineff_sig', None) == click_sig else 0)
                     self._last_ineff_sig = click_sig
                     self._last_ineff_changes = changes0
                     self._last_ineff_msg = (
@@ -2056,15 +2209,9 @@ class Brain:
             if cmd.verb in draw.ALL_DRAW_VERBS:
                 self.draw_budget.release(cmd)  # not on screen: its kept slot is free
             self.feedback.append(f"{cmd.as_written} failed: {res.error}")
-            if res.error.startswith("stale_target"):
-                # Local patch (v12): the control behind #N changed. Nothing
-                # was clicked. Stop the rest of this reply (its later lines
-                # assumed #N worked) and let the planner pick again next turn
-                # from the fresh screenshot and Elements list; not a run stop.
-                self._stale_target = True
-                self.interrupted.set()
-            else:
-                self._stop_on_refused(cmd, f"{cmd.verb} failed: {res.error}")
+            # Stale element or click failure: batch failure barrier already skips remaining blind actions
+            # in this reply while still allowing inspect/settle/done. Never hard-interrupt the whole run.
+            self._stop_on_refused(cmd, f"{cmd.verb} failed: {res.error}")
         self._finish_timing(timing)
 
     def _stop_on_refused(self, cmd: Command, why: str) -> None:
@@ -2177,6 +2324,8 @@ class Brain:
             return None, None
 
     async def _reject_repeat_click(self, cmd: Command, timing: ActionTiming, assessment, reason: str) -> None:
+        if getattr(self, "_turn_actions", None) and self._turn_actions and self._turn_actions[-1] == cmd.as_written:
+            self._turn_actions.pop()  # skipped lines must not count toward stuck-repeat streak
         self._not_run(cmd)
         if assessment is not None:
             assessment.cancel()
@@ -2228,6 +2377,24 @@ class Brain:
         timing.extra["verdict"] = "allow"
         self.confirmed.append(f"{cmd.as_written} (ok)")
         self.feedback.append(msg)
+        # Universal expected-input-target tracking (ALL apps)
+        if cmd.verb in ("open", "window") and not self.cfg.dry_run:
+            try:
+                from .focus_track import foreground_hwnd, browser_windows
+                fg_after = foreground_hwnd()
+                if cmd.verb == "window":
+                    self._expected_input_hwnd = fg_after
+                    self._expected_is_browser = False
+                else:
+                    tgt_s = str(cmd.args.get("text", ""))
+                    is_url = tgt_s.lower().startswith(("http://", "https://"))
+                    self._expected_input_hwnd = fg_after
+                    # Check foreground exe to know if it's a browser
+                    from .focus_track import window_hwnd_info, BROWSER_EXES
+                    _tt, _ex = window_hwnd_info(fg_after)
+                    self._expected_is_browser = is_url or (_ex in BROWSER_EXES)
+            except Exception:
+                pass
         self.print(f"  {cmd.verb}: {msg[:140].replace(chr(10), ' ')}")
         self._log(cmd.verb, line=cmd.as_written)
         # v18 fixed: fast actions (open/window/web) are mutating UI actions
@@ -2710,6 +2877,16 @@ class Brain:
                 from .native_win import foreground_window_desc
                 fg_desc = foreground_window_desc()
                 parts["feedback"] = [f"FOREGROUND NOW: {fg_desc}"] + list(self.feedback)
+                # Live read-only selection status for Office apps (helps model SEE selection instead of guessing!)
+                try:
+                    fg_low = fg_desc.lower()
+                    if any(k in fg_low for k in ("powerpnt", "winword", "excel", "powerpoint", "word")):
+                        import asyncio as _aio
+                        sel_info = await _aio.wait_for(_aio.to_thread(_read_office_selection_info), timeout=0.4)
+                        if sel_info:
+                            parts["feedback"].insert(1, f"OFFICE SELECTION STATUS: {sel_info}")
+                except Exception:
+                    pass
             except Exception:
                 pass
         # Goal-keyword anti-repeat banner: if task asks to search/type "X" and X is already
@@ -2784,9 +2961,22 @@ class Brain:
                 cmd, timing, assessment, plan = item
                 if self._hold is not None:
                     await self._hold.wait()  # an overlapped step_done may still end the task
-                if self._exec_abort_batch is not None and cmd.verb not in ("release", "move"):
-                    # Same-batch failure barrier: never fire later steps of a plan
-                    # whose earlier step failed (e.g. click missed -> do NOT type/enter!).
+                # Pure observation / completion commands NEVER blocked by earlier step failures:
+                _is_observe_or_done = cmd.verb in ("inspect", "done", "say", "settle", "wait")
+                if not _is_observe_or_done and getattr(self, "_save_prompt_pending", False) and cmd.verb not in ("say", "note"):
+                    if assessment is not None:
+                        assessment.cancel()
+                    timing.dispatched_t = self.clock.now()
+                    timing.extra["verdict"] = "allow"
+                    timing.extra["benign_click_skip"] = True
+                    self.confirmed.append(f"{cmd.as_written} (skipped: waiting for user save answer)")
+                    self.print(f"  SKIPPED {cmd.raw}: waiting for user to answer save prompt")
+                    self._finish_timing(timing)
+                    continue
+                if self._exec_abort_batch is not None and cmd.verb == "done" and not self.killswitch.stopped:
+                    pass
+                elif self._exec_abort_batch is not None and not _is_observe_or_done and cmd.verb not in ("release", "move"):
+                    # Same-batch failure barrier: never fire later mutation steps of a plan whose earlier step failed.
                     if assessment is not None:
                         assessment.cancel()
                     timing.dispatched_t = self.clock.now()
@@ -2806,6 +2996,8 @@ class Brain:
                 benign_skip = bool(
                     timing.extra.get("duplicate_open")
                     or timing.extra.get("duplicate_refresh")
+                    or timing.extra.get("benign_click_skip")
+                    or timing.extra.get("anti_spam")
                     or timing.extra.get("unrequested_resize")
                     or (cmd.verb == "maximize" and "did NOT ask" in " ".join(self.feedback[-2:]))
                     or (cmd.verb == "fullscreen" and "did NOT ask" in " ".join(self.feedback[-2:]))
@@ -2858,7 +3050,7 @@ class Brain:
                     self.print(f"ignored after done: {p.raw}")
                     self._log("after_done", turn=turn, raw=p.raw)
                     continue
-                if rejected:
+                if rejected and p.verb not in ("done", "inspect", "settle", "say"):
                     self.print(f"skipped after a rejected line: {p.raw}")
                     self._log("after_rejected", turn=turn, raw=p.raw)
                     skipped.append(p.raw)
@@ -3171,7 +3363,7 @@ class Brain:
                     self._last_mutating_cmd = None
                     return False
                 if False:
-                    no_change = True
+                    pass
                     self.feedback.append(
                         f"No visible screen change after {cmd.as_written}. "
                         "In web browsers or background mode, Return may not submit the form: "
@@ -3407,6 +3599,7 @@ class Brain:
             self._turn_strokes = self._stroke_points = 0
             self._stroke_capped = False
             self._turn_verbs = set()
+            self._blind_menu_chain = None  # set when alt/ctrl menu chain used this turn without observation
             self._turn_actions, self._repeat_blocked = [], []
             changes0 = getattr(self.ring, "changes", None)
             self._model_failed = False
@@ -3487,6 +3680,11 @@ class Brain:
                 break
             reread = blip_retried = False
             result.commands += n
+            if getattr(self, "_save_prompt_pending", False):
+                result.status = "asked"
+                result.summary = "文档有未保存更改，请按住 Ctrl 说「保存」或「不保存」"
+                self._log("save_prompt_waiting", turn=turn)
+                break
             if self.killswitch.stopped:  # also when a line stopped it after the stream ended
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
                 break
