@@ -3,6 +3,8 @@ server that speaks /v1/chat/completions. OpenRouter subclasses this."""
 
 from __future__ import annotations
 
+import os
+
 from typing import AsyncIterator, Sequence
 from urllib.parse import urlsplit
 
@@ -97,7 +99,21 @@ class OpenAICompatibleProvider:
                     p["reasoning_effort"] = eff
             p["temperature"] = 0.1
             return p
-        if self.think_off:
+        # Model does not accept ANY reasoning/thinking parameter: omit them completely.
+        if os.environ.get("FREEFALL_THINK_NONE_PARAM") == "1":
+            return p
+        # Runtime-selected thinking effort from voice settings (env vars) overrides defaults.
+        env_eff = os.environ.get("FREEFALL_REASONING_EFFORT", "").strip().lower()
+        if env_eff in ("none", "off", "disabled") or os.environ.get("FREEFALL_THINK_OFF") == "1":
+            p.update(OLLAMA_THINK_OFF)
+            p["reasoning_effort"] = "none"
+        elif env_eff:
+            if env_eff in ("minimal", "max"):
+                # Map extreme labels safely for standard OpenAI-compatible servers
+                p["reasoning_effort"] = "low" if env_eff == "minimal" else "high"
+            else:
+                p["reasoning_effort"] = env_eff
+        elif self.think_off:
             p.update(OLLAMA_THINK_OFF)
         elif self.reasoning_effort:
             p["reasoning_effort"] = self.reasoning_effort

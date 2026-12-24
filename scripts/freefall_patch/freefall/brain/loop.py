@@ -368,6 +368,86 @@ class CommandSink(Protocol):
     def release_all(self) -> list[OSEvent]: ...
 
 
+
+
+def user_says_refresh(brain) -> bool:
+    """True only when the user's current instruction explicitly asks to refresh/reload."""
+    raw = str(getattr(brain, "task", "") or "")
+    part = raw.rsplit("【用户指令】", 1)[-1] if "【用户指令】" in raw else raw
+    part = re.split(r"【(?:极速|自然回应)", part)[0]
+    return bool(re.search(r"刷新|重新加载|reload|refresh", part, re.I))
+
+
+
+def _scan_browser_windows_for_text(needle: str) -> bool:
+    """Best-effort read-only UIA text search across visible browser windows (Edge/Chrome).
+    Used by `waitfor` so opening a URL in a background browser tab still detects page text."""
+    if sys.platform != "win32" or not needle:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        u32 = ctypes.windll.user32
+        hwnds: list[int] = []
+        CMP = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+
+        def cb(h, _lp):
+            if u32.IsWindowVisible(h) and u32.GetWindowTextLengthW(h) > 0:
+                cls = ctypes.create_unicode_buffer(64)
+                u32.GetClassNameW(h, cls, 64)
+                if cls.value in ("Chrome_WidgetWin_1",):
+                    hwnds.append(int(h))
+            return True
+
+        u32.EnumWindows(CMP(cb), 0)
+        if not hwnds:
+            return False
+        from .uia_win import _uia_setup, _ours
+        auto, U = _uia_setup()
+        nl = needle.lower()
+        with auto.UIAutomationInitializerInThread():
+            for h in hwnds[:3]:
+                if _ours(h):
+                    continue
+                try:
+                    root_c = auto.ControlFromHandle(h)
+                    if root_c is None:
+                        continue
+                    # Search text and tab/control elements for matching name (top 300 nodes)
+                    found, visited = _uia_tree_has_text(root_c, nl, max_nodes=260)
+                    if found:
+                        return True
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    return False
+
+
+def _uia_tree_has_text(root_ctrl, nl: str, max_nodes: int = 260) -> tuple[bool, int]:
+    stack = [root_ctrl]
+    cnt = 0
+    while stack and cnt < max_nodes:
+        e = stack.pop()
+        cnt += 1
+        try:
+            nm = (e.Name or "")
+            if nm and nl in nm.lower():
+                return True, cnt
+        except Exception:
+            pass
+        try:
+            kids = e.GetChildren()
+            if kids:
+                # cap direct fan-out to keep scan <300ms
+                for k in kids[:40]:
+                    stack.append(k)
+        except Exception:
+            pass
+    return False, cnt
+
+
+
 class Brain:
     # A mutating line, or a line a `point` returns, that is denied, declined
     # or fails stops the run (public #296): the lines after it were planned
@@ -1477,6 +1557,27 @@ class Brain:
                 from .native_win import maximize_window
                 self._fast_action(cmd, timing, lambda: maximize_window("current", dry_run=bool(self.cfg.dry_run)))
                 return
+            kl_norm = [("ctrl" if k in ("ctrl", "control") else k) for k in keys_l]
+            if kl_norm in (["ctrl", "r"], ["ctrl", "f5"], ["f5"]):
+                # Ctrl+R / F5 refresh: allow at most ONCE per task unless user explicitly asked to refresh.
+                # Prevents planner template loops ("refresh -> scroll -> inspect" every turn).
+                if not user_says_refresh(self):
+                    now_r = time.monotonic()
+                    if getattr(self, "_refresh_used", False):
+                        self._not_run(cmd)
+                        if assessment is not None:
+                            assessment.cancel()
+                        timing.dispatched_t = self.clock.now()
+                        timing.extra["verdict"] = "allow"
+                        timing.extra["duplicate_refresh"] = True
+                        msg = "Refresh (Ctrl+R / F5) already used once in this task — SKIPPED duplicate refresh. Do NOT refresh again; work with the current page screenshot and Elements to find the video/item and click it directly."
+                        self.feedback.append(msg)
+                        self.confirmed.append(f"{cmd.as_written} (skipped: already refreshed once)")
+                        self.print(f"  SKIPPED {cmd.raw}: refresh already used once in this task")
+                        self._log("duplicate_refresh_skipped", line=cmd.as_written)
+                        self._finish_timing(timing)
+                        return
+                    self._refresh_used = True
             if keys_l in (["cmd", "e"], ["win", "e"]):
                 # Win+E on Windows 11 opens Home (主文件夹), NOT This PC, and every
                 # press spawns a NEW Explorer window. Allow at most one Win+E per task;
@@ -2397,15 +2498,18 @@ class Brain:
             frame = self.ring.newest()
             if frame is None:
                 continue
-            # Rescan UIA every 150ms (fast cached read; capped at 0.8s per scan)
+            # Rescan UIA every 150ms; if foreground is NOT the browser (e.g. ZCode stayed focused
+            # after open URL), ALSO scan visible Edge/Chrome/Firefox windows so we don't falsely time out.
             try:
                 from .uia_win import element_table as _uia_t
                 t = await asyncio.wait_for(
                     self._run_uia_guarded(_uia_t, frame, self.space), timeout=0.8
                 )
+                found = self._text_in_table(t, text)
                 if t is not None:
                     self.table = t
-                found = self._text_in_table(t, text)
+                if not found and sys.platform == "win32":
+                    found = await asyncio.to_thread(_scan_browser_windows_for_text, text)
             except Exception:
                 pass
         elapsed_ms = int((time.monotonic() - start_m) * 1000)
@@ -2701,6 +2805,7 @@ class Brain:
                 # the goal is still fine, let following `done` or next safe step continue!
                 benign_skip = bool(
                     timing.extra.get("duplicate_open")
+                    or timing.extra.get("duplicate_refresh")
                     or timing.extra.get("unrequested_resize")
                     or (cmd.verb == "maximize" and "did NOT ask" in " ".join(self.feedback[-2:]))
                     or (cmd.verb == "fullscreen" and "did NOT ask" in " ".join(self.feedback[-2:]))

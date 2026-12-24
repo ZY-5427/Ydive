@@ -398,12 +398,46 @@ def load_hud_minimized() -> bool:
         return False
 
 
-def save_hud_minimized(flag: bool) -> None:
+def _read_hud_state() -> dict:
+    try:
+        d = json.loads(HUD_STATE_FILE.read_text(encoding="utf-8-sig"))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_hud_state(d: dict) -> None:
     try:
         HUD_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        HUD_STATE_FILE.write_text(json.dumps({"minimized": bool(flag)}), encoding="utf-8")
+        HUD_STATE_FILE.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
     except Exception:
         pass
+
+
+def save_hud_minimized(flag: bool) -> None:
+    d = _read_hud_state()
+    d["minimized"] = bool(flag)
+    _write_hud_state(d)
+
+
+def save_hud_position(frac_x: float, frac_y: float, scr_w: int, scr_h: int) -> None:
+    """Persist dragged HUD position as a fraction of work-area so it adapts to any resolution/DPI."""
+    d = _read_hud_state()
+    d["pos_frac"] = [round(float(frac_x), 4), round(float(frac_y), 4)]
+    d["pos_screen"] = [int(scr_w), int(scr_h)]
+    _write_hud_state(d)
+
+
+def load_hud_position_frac() -> tuple[float, float] | None:
+    try:
+        pf = _read_hud_state().get("pos_frac")
+        if isinstance(pf, list) and len(pf) == 2:
+            fx, fy = float(pf[0]), float(pf[1])
+            if -0.2 <= fx <= 1.2 and -0.2 <= fy <= 1.2:
+                return max(0.0, min(1.0, fx)), max(0.0, min(1.0, fy))
+    except Exception:
+        pass
+    return None
 
 
 def materials_dir() -> pathlib.Path:
@@ -502,7 +536,7 @@ class Capsule:
     VOICE_PANEL_H = 500
     MEMORY_PANEL_H = 560
     MODEL_MENU_H = 230
-    MODEL_PANEL_H = 470
+    MODEL_PANEL_H = 520
     LIST_PANEL_H = 520
     ITEM_PANEL_H = 360
     MATERIALS_PANEL_H = 500
@@ -591,6 +625,20 @@ class Capsule:
             pass
         BOTTOM_GAP = 5  # logical px above the taskbar/work-area bottom edge
 
+        _pos_frac = [load_hud_position_frac()]  # None => default bottom-centre
+
+        def workarea_rect() -> tuple[int, int, int, int]:
+            sw = root.winfo_screenwidth()
+            sh = root.winfo_screenheight()
+            x0, y0, x1, y1 = 0, 0, sw, sh
+            try:
+                rc = wt.RECT()
+                if user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rc), 0) and rc.right > rc.left:
+                    x0, y0, x1, y1 = int(rc.left), int(rc.top), int(rc.right), int(rc.bottom)
+            except Exception:
+                pass
+            return x0, y0, x1, y1
+
         def screen_layout(width: int | None = None) -> tuple[int, int]:
             """Current (x, bottom) in Tk's coordinate space. Recomputed on
             every call so unplugging a monitor / changing resolution / DPI
@@ -648,6 +696,16 @@ class Capsule:
             w_now = self.MINI_W if mini_now else (self.SETTINGS_W if wide_now else self.W)
             x_now, bottom_now = screen_layout(w_now)
             yy2 = max(0, bottom_now - hh_now)
+            if _pos_frac[0] is not None:
+                fx, fy = _pos_frac[0]
+                wx0, wy0, wx1, wy1 = workarea_rect()
+                aw = max(1, wx1 - wx0 - w_now)
+                ah = max(1, wy1 - wy0 - hh_now)
+                x_now = int(round(wx0 + fx * aw))
+                yy2 = int(round(wy0 + fy * ah))
+                # Hard clamp inside work area so window never lands off-screen
+                x_now = max(wx0, min(wx1 - min(w_now, wx1 - wx0), x_now))
+                yy2 = max(wy0, min(wy1 - min(hh_now, wy1 - wy0), yy2))
             root.geometry(f"{w_now}x{hh_now}+{x_now}+{yy2}")
             CAPSULE_RECT[:] = [x_now, yy2, x_now + w_now, yy2 + hh_now]
             cv.configure(width=w_now, height=hh_now)
@@ -682,6 +740,63 @@ class Capsule:
         def nbtn_boxes(hh_now: int):
             y0, y1 = hh_now - 38, hh_now - 8
             return (20, y0, 104, y1), (260, y0, 348, y1), (358, y0, 422, y1)  # gear, toggle, cancel
+
+        def drag_bar_box(hh_now: int) -> tuple[int, int, int, int]:
+            # Thick grip bar in the exact bottom centre between 设置 and 取消 (visible in compact main card;
+            # wider centred hit box for comfortable grabbing)
+            cx = self.W // 2 if (self._mode[0] == 0 and not self._expanded[0] and not self._mini[0]) else 220
+            by = hh_now - 14
+            return (cx - 34, by - 6, cx + 34, by + 6)
+
+        _drag = {"active": False, "sx": 0, "sy": 0, "wx": 0, "wy": 0, "moved": False}
+
+        def _on_drag_start(ev) -> None:
+            if not _hit(drag_bar_box(cv.winfo_height()), ev.x, ev.y):
+                return
+            try:
+                top_h = user32.GetParent(cv.winfo_id()) or cv.winfo_id()
+                r = wt.RECT()
+                user32.GetWindowRect(top_h, ctypes.byref(r))
+                wx, wy = int(r.left), int(r.top)
+            except Exception:
+                wx, wy = root.winfo_x(), root.winfo_y()
+            _drag.update(active=True, sx=ev.x_root, sy=ev.y_root, wx=wx, wy=wy, moved=False)
+            cv.configure(cursor="fleur")
+
+        def _on_drag_motion(ev) -> None:
+            if not _drag["active"]:
+                return
+            dx = ev.x_root - _drag["sx"]
+            dy = ev.y_root - _drag["sy"]
+            if abs(dx) > 2 or abs(dy) > 2:
+                _drag["moved"] = True
+            nx, ny = _drag["wx"] + dx, _drag["wy"] + dy
+            try:
+                cv.winfo_toplevel().geometry(f"+{nx}+{ny}")
+                root.update_idletasks()
+            except Exception:
+                pass
+
+        def _on_drag_end(ev) -> None:
+            if not _drag["active"]:
+                return
+            _drag["active"] = False
+            cv.configure(cursor="")
+            try:
+                top_h = user32.GetParent(cv.winfo_id()) or cv.winfo_id()
+                r = wt.RECT()
+                user32.GetWindowRect(top_h, ctypes.byref(r))
+                wx0, wy0, wx1, wy1 = workarea_rect()
+                w_now, h_now = (r.right - r.left), (r.bottom - r.top)
+                aw = max(1, wx1 - wx0 - w_now)
+                ah = max(1, wy1 - wy0 - h_now)
+                fx = max(0.0, min(1.0, (r.left - wx0) / aw))
+                fy = max(0.0, min(1.0, (r.top - wy0) / ah))
+                _pos_frac[0] = (fx, fy)
+                save_hud_position(fx, fy, wx1 - wx0, wy1 - wy0)
+                log(f"HUD position saved: frac=({fx:.3f}, {fy:.3f})")
+            except Exception as exc:
+                log(f"HUD position save failed: {exc}")
 
         OPT0_BOX = (18, 52, 422, 94)
         OPT1_BOX = (18, 99, 422, 141)
@@ -781,18 +896,27 @@ class Capsule:
                 cfg = dict(loader()) if callable(loader) else {}
             except Exception:
                 cfg = {}
+            eff_init = effective_effort(cfg) if m == 8 else "off"
             self._form = {"protocol": str(cfg.get("protocol", "")), "base_url": str(cfg.get("base_url", "")),
                           "api_key": str(cfg.get("api_key", "")), "model": str(cfg.get("model", "")),
-                          "thinking": bool(cfg.get("thinking", False))}
+                          "thinking": bool(eff_init != "off"), "effort": eff_init}
+            self._eff_codes = None  # None = loading probe; list of supported codes ([] = no thinking support)
+            self._eff_probe_msg = ""
+
             ids = [p[0] for p in (VOICE_PROTOCOLS if m == 7 else TASK_PROTOCOLS)]
             if self._form["protocol"] not in ids:
                 self._form["protocol"] = ids[0]
+            wp0 = ensure_entry("protocol")
+            wp0.delete(0, "end")
+            wp0.insert(0, self._form["protocol"])
             for k in ("base_url", "api_key", "model"):
                 w = ensure_entry(k)
                 w.delete(0, "end")
                 w.insert(0, self._form[k])
             self._mode[0] = m
             self._toast = ""
+            if m == 8:
+                _start_effort_probe(force=False)
             apply_geom(hh_for_mode(m))
             draw()
             root.deiconify()
@@ -809,6 +933,9 @@ class Capsule:
             old = plist[idx]
             new = plist[(idx + 1) % len(plist)]
             self._form["protocol"] = new[0]
+            wp = ensure_entry("protocol")
+            wp.delete(0, "end")
+            wp.insert(0, new[0])
             wb = ensure_entry("base_url")
             if wb.get().strip() in (old[2], ""):
                 wb.delete(0, "end")
@@ -827,13 +954,100 @@ class Capsule:
                 if wm.get().strip() in (old_def, ""):
                     wm.delete(0, "end")
                     wm.insert(0, new_def)
+                self._eff_codes = None
+                _start_effort_probe(force=False)
             draw()
             refocus_later()
 
         def set_thinking(v: bool) -> None:
-            self._form["thinking"] = bool(v)
+            set_effort_level("auto" if v else "off")
+
+        def set_effort_level(code: str) -> None:
+            self._form["effort"] = str(code)
+            self._form["thinking"] = (str(code) != "off")
             draw()
             refocus_later()
+
+        def effort_btn_boxes(n_items: int) -> list[tuple[float, float, float, float]]:
+            cols = 4 if n_items == 4 else (3 if n_items > 4 else max(1, n_items))
+            w_box = 94.0 if cols == 4 else 128.0
+            gap = 8.0
+            total_w = cols * w_box + (cols - 1) * gap
+            x_start = (440 - total_w) / 2.0
+            out = []
+            for idx in range(n_items):
+                r, c = divmod(idx, cols)
+                x0 = x_start + c * (w_box + gap)
+                y0 = 300 + r * 34
+                out.append((x0, y0, x0 + w_box, y0 + 28))
+            return out
+
+        def _effort_rows() -> int:
+            sup = supported_efforts(self._form.get("protocol") or "deepseek")
+            n = len(sup)
+            return 1 if n == 4 or n <= 2 else (2 if n > 4 else 1)
+
+        def _ui_effort_options() -> list[tuple[str, str]]:
+            """Build [(code, label)] purely from live-probed supported codes for the current endpoint."""
+            codes = self._eff_codes
+            if codes is None:
+                # While probing, show known fallback quietly
+                codes = [c for c, _ in supported_efforts(self._form.get("protocol") or "deepseek")]
+            code_set = set(codes)
+            labels = dict((c, l) for c, l in [
+                ("off", "关"), ("low", "低"), ("medium", "中"), ("high", "高"),
+                ("xhigh", "超高"), ("max", "极致"), ("minimal", "极简"),
+            ])
+            ordered_known = ["off", "low", "medium", "high", "xhigh", "max"]
+            ordered = [c for c in ordered_known if c in code_set] + sorted(code_set - set(ordered_known))
+            opts = [(c, labels.get(c, c)) for c in ordered]
+            # "自动" is offered ONLY when `off` is supported (auto uses thinking-off for simple tasks)
+            if "off" in code_set and opts:
+                opts.append(("auto", "自动"))
+            return opts
+
+        def _start_effort_probe(force: bool = False) -> None:
+            if self._mode[0] != 8:
+                return
+            proto = self._form.get("protocol", "deepseek").strip().lower()
+            wp_pe = ensure_entry("protocol")
+            typed_p = wp_pe.get().strip()
+            if typed_p:
+                tl = typed_p.lower()
+                proto = {"豆包": "doubao-ark", "火山": "doubao-ark", "火山方舟": "doubao-ark", "自定义": "openai-compatible",
+                         "claude": "anthropic", "anthropic": "anthropic"}.get(typed_p, tl)
+                if proto not in {p[0] for p in TASK_PROTOCOLS}:
+                    proto = "openai-compatible"
+            wb, wk, wm = ensure_entry("base_url"), ensure_entry("api_key"), ensure_entry("model")
+            burl = wb.get().strip() or self._form.get("base_url", "")
+            key = wk.get().strip() or self._form.get("api_key", "")
+            mdl = wm.get().strip() or self._form.get("model", "") or TASK_DEFAULT_MODELS.get(proto, "")
+            sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+            import effort_probe as _ep
+            if not force:
+                cached = _ep.load_cached(proto, burl, mdl)
+                if cached is not None:
+                    self._eff_codes = cached
+                    self._eff_probe_msg = "已读取本机实测结果"
+                    if self._form.get("effort") not in cached and self._form.get("effort") != "auto":
+                        self._form["effort"] = cached[0] if cached else "off"
+                        self._form["thinking"] = self._form["effort"] != "off"
+                    draw()
+                    return
+            self._eff_codes = None
+            self._eff_probe_msg = "正在实测接口支持的档位…"
+            draw()
+            my_mode_ts = time.monotonic()
+            self._last_probe_ts = my_mode_ts
+
+            def work():
+                codes, st = _ep.probe_efforts_sync(proto, burl, key, mdl, timeout=9.0)
+                if codes is not None:
+                    _ep.save_cached(proto, burl, mdl, codes)
+                self._q.put({"_eff_probe_result": True, "_ts": my_mode_ts, "codes": codes, "status": st,
+                             "state": None})
+
+            threading.Thread(target=work, daemon=True).start()
 
         def open_settings_main() -> None:
             try:
@@ -1038,9 +1252,15 @@ class Capsule:
 
         def collect_form() -> dict:
             cfg = dict(self._form)
-            for k in ("base_url", "api_key", "model"):
+            for k in ("protocol", "base_url", "api_key", "model"):
                 cfg[k] = ensure_entry(k).get().strip()
-            cfg["thinking"] = bool(self._form.get("thinking", False))
+            if getattr(self, "_eff_codes", None) is not None:
+                cfg["effort_options"] = list(self._eff_codes)
+            if "effort" in self._form and self._form["effort"]:
+                cfg["effort"] = str(self._form["effort"])
+                cfg["thinking"] = cfg["effort"] != "off"
+            else:
+                cfg["thinking"] = bool(self._form.get("thinking", False))
             return cfg
 
         def do_save() -> None:
@@ -1137,7 +1357,12 @@ class Capsule:
             return box[0] <= px <= box[2] and box[1] <= py <= box[3]
 
         def _click(event):
+            if _drag.get("moved"):
+                _drag["moved"] = False
+                return
             px, py = event.x, event.y
+            if (m_mode := self._mode[0]) == 0 and _hit(drag_bar_box(hh_for_mode(0)), px, py):
+                return
             m = self._mode[0]
             if m == 1:
                 if _hit(OPT0_BOX, px, py):
@@ -1246,21 +1471,24 @@ class Capsule:
                     open_model_menu()
                 elif _hit(sb, px, py):
                     do_save()
-                elif _hit(PROTO_BOX, px, py):
+                elif _hit((20, 132, 96, 166), px, py):
                     cycle_protocol()
-                elif _hit(THK_OFF_BOX, px, py):
-                    set_thinking(False)
-                elif _hit(THK_ON_BOX, px, py):
-                    set_thinking(True)
-                return
-            if m in (2, 3):
-                bb, ab, sb = editor_boxes(hh_for_mode(m))
-                if _hit(bb, px, py):
-                    back_to_main()
-                elif _hit(ab, px, py):
-                    open_list(0 if m == 2 else 1)
-                elif _hit(sb, px, py):
-                    do_save()
+                elif self._mode[0] == 8:
+                    if _hit((310, 276, 420, 300), px, py):
+                        _start_effort_probe(force=True)
+                    else:
+                        opts = _ui_effort_options()
+                        n_it = len(opts)
+                        cols = 4 if n_it == 4 else (3 if n_it >= 3 else max(1, n_it))
+                        w_b = 94.0 if cols == 4 else 128.0
+                        gap_b = 8.0
+                        xs = (440.0 - (cols * w_b + (cols - 1) * gap_b)) / 2.0
+                        for idx, (code, _w) in enumerate(opts):
+                            r, c = divmod(idx, cols)
+                            bx = (xs + c * (w_b + gap_b), 306 + r * 33, xs + c * (w_b + gap_b) + w_b, 306 + r * 33 + 26)
+                            if _hit(bx, px, py):
+                                set_effort_level(code)
+                                break
                 return
             if m in (9, 10):
                 hh_now = hh_for_mode(m)
@@ -1325,9 +1553,9 @@ class Capsule:
                 return
             if not self._expanded[0]:
                 wc = self.W
-                gear = (14, 114, 82, 137)
-                cb = (wc - 82, 114, wc - 14, 137)
-                tb = (wc // 2 - 30, 114, wc // 2 + 30, 137)
+                gear = (14, 114, 78, 137)
+                cb = (wc - 78, 114, wc - 14, 137)
+                tb = (wc // 2 + 4, 11, wc // 2 + 62, 35)
             else:
                 gear, tb, cb = nbtn_boxes(hh_for_mode(0))
             if _hit(gear, px, py):
@@ -1367,8 +1595,8 @@ class Capsule:
                 over = _hit(MOPT1_BOX, px, py) or _hit(MOPT2_BOX, px, py) or _hit(M_BACK_BOX, px, py)
             elif m in (7, 8):
                 bb, sb = page_boxes(hh_for_mode(m))
-                over = (_hit(bb, px, py) or _hit(sb, px, py) or _hit(PROTO_BOX, px, py)
-                        or _hit(THK_OFF_BOX, px, py) or _hit(THK_ON_BOX, px, py))
+                over = (_hit(bb, px, py) or _hit(sb, px, py) or _hit(PROTO_BOX, px, py) or _hit((310, 276, 420, 300), px, py)
+                        or (m == 8 and 300 <= py <= 430 and 20 <= px <= 420))
             elif m in (2, 3):
                 bb, ab, sb = editor_boxes(hh_for_mode(m))
                 over = _hit(bb, px, py) or _hit(ab, px, py) or _hit(sb, px, py)
@@ -1397,17 +1625,18 @@ class Capsule:
                     over = _hit(self.MINI_RESTORE_BOX, px, py)
                 elif not self._expanded[0]:
                     wc = self.W
-                    over = (_hit((wc - 28, 6, wc - 4, 40), px, py) or _hit((14, 114, 82, 137), px, py)
-                            or _hit((wc - 82, 114, wc - 14, 137), px, py)
+                    over = (_hit((wc - 28, 6, wc - 4, 40), px, py) or _hit((14, 114, 78, 137), px, py)
+                            or _hit((wc - 78, 114, wc - 14, 137), px, py)
                             or (cur is not None and cur.get("toggle") in ("stop", "resume")
-                                and _hit((wc // 2 - 30, 114, wc // 2 + 30, 137), px, py)))
+                                and _hit((wc // 2 + 4, 11, wc // 2 + 62, 35), px, py)))
                 else:
                     gear, tb, cb = nbtn_boxes(hh_for_mode(0))
                     over = (_hit(self.CHEV_BOX, px, py) or _hit(gear, px, py) or _hit(cb, px, py)
                             or _hit((self.W - 116, 8, self.W - 84, 44), px, py)
                             or (cur is not None and cur.get("toggle") in ("stop", "resume")
                                 and _hit(tb, px, py)))
-            cv.configure(cursor="hand2" if over else "")
+            on_grip = _hit(drag_bar_box(cv.winfo_height()), px, py) and not self._mini[0]
+            cv.configure(cursor="fleur" if on_grip else ("hand2" if over else ""))
 
         def _wheel(event):
             if self._mode[0] == 4:
@@ -1433,6 +1662,9 @@ class Capsule:
                         draw()
                 return "break"
 
+        cv.bind("<Button-1>", _on_drag_start, add="+")
+        cv.bind("<B1-Motion>", _on_drag_motion)
+        cv.bind("<ButtonRelease-1>", _on_drag_end)
         cv.bind("<Button-1>", _click)
         cv.bind("<Motion>", _motion)
         cv.bind("<MouseWheel>", _wheel)
@@ -1626,25 +1858,32 @@ class Capsule:
                 else:
                     cv.create_text(38, 95, text="—", anchor="w", fill=self.SEP, font=f_body)
                 cv.create_line(14, 108, w_c - 14, 108, fill=self.SEP)
-                # Compact bottom buttons aligned to 400px width
-                b_g = (14, 114, 82, 137)
-                b_t = (w_c // 2 - 30, 114, w_c // 2 + 30, 137)
-                b_c = (w_c - 82, 114, w_c - 14, 137)
-                button(b_g, "设置", self.TRACK)
+                # Compact bottom buttons aligned to 400px width, with thick drag grip in exact centre
+                b_g = (14, 114, 78, 137)
+                b_c = (w_c - 78, 114, w_c - 14, 137)
+                cv.create_polygon(_round_rect_box_pts(b_g, 10.0), smooth=False, fill="#3A3A3E", outline="")
+                cv.create_polygon(_round_rect_box_pts(b_c, 10.0), smooth=False, fill="#3A3A3E", outline="")
+                cv.create_text((b_g[0]+b_g[2])/2, (b_g[1]+b_g[3])/2, text="设置", anchor="center", fill="#F2F2F7", font=f_label)
+                cv.create_text((b_c[0]+b_c[2])/2, (b_c[1]+b_c[3])/2, text="取消", anchor="center", fill="#FFB74D", font=f_label)
+                # Thick grip bar (44 x 5) in exact bottom-centre between 设置 and 取消
+                g_cx = w_c // 2
+                cv.create_polygon(_round_rect_box_pts((g_cx - 22, 122, g_cx + 22, 127), 2.5), smooth=False,
+                                  fill="#8E8E93", outline="")
+                # Stop/continue button sits in header centre (between progress and timer) so it never crowds the grip
                 if toggle in ("stop", "resume"):
+                    b_t = (w_c // 2 + 4, 11, w_c // 2 + 62, 35)
                     button(b_t, "停止" if toggle == "stop" else "继续", self.TEXT)
-                button(b_c, "取消", "#FF9F0A")
                 return
 
             # ---- expanded floating panel ----
             cv.create_text(20, 64, text="当前这句", anchor="w", fill=self.DIM, font=f_label)
-            lines = wrap_lines(heard, f_body, self.W - 40, 5) or ["…"]
+            lines = wrap_lines(heard, f_body, self.SETTINGS_W - 40, 5) or ["…"]
             yy2 = 84
             for ln in lines:
                 cv.create_text(20, yy2, text=ln, anchor="w", fill=self.TEXT if heard else self.SEP, font=f_body)
                 yy2 += 18
             yy2 += 4
-            cv.create_line(18, yy2, self.W - 18, yy2, fill=self.SEP)
+            cv.create_line(18, yy2, self.SETTINGS_W - 18, yy2, fill=self.SEP)
             yy2 += 20
             cv.create_text(20, yy2, text="最近语音（最新在上）", anchor="w", fill=self.DIM, font=f_label)
             yy2 += 22
@@ -1659,21 +1898,22 @@ class Capsule:
                     except Exception:
                         t_str, txt = "", str(item)
                     line = f"{t_str}  {txt}" if t_str else txt
-                    cv.create_text(20, yy2, text=ellipsize(line, f_body, self.W - 40), anchor="w",
+                    cv.create_text(20, yy2, text=ellipsize(line, f_body, self.SETTINGS_W - 40), anchor="w",
                                    fill=self.TEXT, font=f_body)
                     yy2 += 24
-            cv.create_line(18, hh_now - 48, self.W - 18, hh_now - 48, fill=self.SEP)
+            cv.create_line(18, hh_now - 48, self.SETTINGS_W - 18, hh_now - 48, fill=self.SEP)
             button(gear, "⚙ 设置", self.TRACK)
             if toggle in ("stop", "resume"):
                 button(tb, "停止" if toggle == "stop" else "继续", self.TEXT)
             button(cb, "取消", "#FF9F0A")
+            cv.create_polygon(_round_rect_box_pts((200, hh_now - 19, 240, hh_now - 14), 2.5), smooth=False, fill="#6E6E73", outline="")
 
         def draw_list() -> None:
             m = self._mode[0]
             hh_now = hh_for_mode(m)
             cv.delete("all")
             for inset, fill in ((0.0, self.EDGE), (1.3, self.PILL)):
-                cv.create_polygon(_round_rect_pts(self.W, hh_now, inset, 22.0), smooth=False,
+                cv.create_polygon(_round_rect_pts(self.SETTINGS_W, hh_now, inset, 22.0), smooth=False,
                                   fill=fill, outline="")
             items = list_items(self._list_kind)
             n = len(items)
@@ -1681,14 +1921,14 @@ class Capsule:
             self._list_scroll = max(0, min(self._list_scroll, max_scroll))
             title = "语音特化 · 已添加" if self._list_kind == 0 else "操作记忆 · 已添加"
             cv.create_text(20, 26, text=title, anchor="w", fill=self.TEXT, font=f_title)
-            cv.create_line(18, 48, self.W - 18, 48, fill=self.SEP)
+            cv.create_line(18, 48, self.SETTINGS_W - 18, 48, fill=self.SEP)
             if n == 0:
                 cv.create_text(20, 68, text="还没有已添加的内容", anchor="w", fill=self.DIM, font=f_body)
             else:
                 end = min(n, self._list_scroll + LIST_VISIBLE)
                 extra = " · 滚轮翻页" if n > LIST_VISIBLE else ""
                 hint = f"共 {n} 条 · 显示 {self._list_scroll + 1}-{end}{extra} · 点一项可编辑/删除"
-                cv.create_text(20, 68, text=ellipsize(hint, f_body, self.W - 40), anchor="w",
+                cv.create_text(20, 68, text=ellipsize(hint, f_body, self.SETTINGS_W - 40), anchor="w",
                                fill=self.DIM, font=f_body)
             for slot in range(LIST_VISIBLE):
                 idx = self._list_scroll + slot
@@ -1716,7 +1956,7 @@ class Capsule:
                 cv.create_line(429, pos, 429, pos + thumb, fill=self.TRACK, width=3)
             if 0 <= self._list_sel < n:
                 sel_text = f"已选第 {self._list_sel + 1} 条：{items[self._list_sel]}"
-                cv.create_text(20, 394, text=ellipsize(sel_text, f_body, self.W - 40), anchor="w",
+                cv.create_text(20, 394, text=ellipsize(sel_text, f_body, self.SETTINGS_W - 40), anchor="w",
                                fill=self.TEXT, font=f_body)
                 button(LIST_EDIT_BOX, "编辑", self.TEXT)
                 button(LIST_DEL_BOX, "删除", "#FF9F0A")
@@ -1735,16 +1975,16 @@ class Capsule:
             hh_now = hh_for_mode(m)
             cv.delete("all")
             for inset, fill in ((0.0, self.EDGE), (1.3, self.PILL)):
-                cv.create_polygon(_round_rect_pts(self.W, hh_now, inset, 22.0), smooth=False,
+                cv.create_polygon(_round_rect_pts(self.SETTINGS_W, hh_now, inset, 22.0), smooth=False,
                                   fill=fill, outline="")
             title = "编辑语音特化" if self._edit_kind == 0 else "编辑操作记忆"
             cv.create_text(20, 26, text=title, anchor="w", fill=self.TEXT, font=f_title)
-            cv.create_line(18, 48, self.W - 18, 48, fill=self.SEP)
+            cv.create_line(18, 48, self.SETTINGS_W - 18, 48, fill=self.SEP)
             cv.create_text(20, 66, text="改完点保存；点返回不保存。", anchor="w", fill=self.DIM, font=f_body)
             ed = ensure_edit()
             top = 86
             edit_h = max(40, (hh_now - 66) - top)
-            cv.create_window(20, top, anchor="nw", width=self.W - 40, height=edit_h, window=ed)
+            cv.create_window(20, top, anchor="nw", width=self.SETTINGS_W - 40, height=edit_h, window=ed)
             if self._toast:
                 cv.create_text(20, hh_now - 54, text=ellipsize(self._toast, f_body, 286), anchor="w",
                                fill="#30D158", font=f_body)
@@ -1757,14 +1997,14 @@ class Capsule:
             hh_now = hh_for_mode(4)
             cv.delete("all")
             for inset, fill in ((0.0, self.EDGE), (1.3, self.PILL)):
-                cv.create_polygon(_round_rect_pts(self.W, hh_now, inset, 22.0), smooth=False,
+                cv.create_polygon(_round_rect_pts(self.SETTINGS_W, hh_now, inset, 22.0), smooth=False,
                                   fill=fill, outline="")
             cv.create_text(20, 26, text="资料夹", anchor="w", fill=self.TEXT, font=f_title)
-            cv.create_line(18, 48, self.W - 18, 48, fill=self.SEP)
+            cv.create_line(18, 48, self.SETTINGS_W - 18, 48, fill=self.SEP)
             hint = ("放个人资料（.md / .txt / .json / .csv）。平时模型不读，只有你说「从资料夹读…」时才读；"
                     "文件只存本机、不进配置包/云盘；读出的内容会随任务发给模型，别放未发表数据。")
             hy = 62
-            for ln in wrap_lines(hint, f_body, self.W - 40, 3):
+            for ln in wrap_lines(hint, f_body, self.SETTINGS_W - 40, 3):
                 cv.create_text(20, hy, text=ln, anchor="w", fill=self.DIM, font=f_body)
                 hy += 17
             items = list_materials()
@@ -1777,7 +2017,7 @@ class Capsule:
             else:
                 extra = " · 滚轮翻页" if n > mat_visible else ""
                 hint2 = f"共 {n} 个文件{extra} · 打开资料夹可改名/删除"
-                cv.create_text(20, 134, text=ellipsize(hint2, f_body, self.W - 40), anchor="w",
+                cv.create_text(20, 134, text=ellipsize(hint2, f_body, self.SETTINGS_W - 40), anchor="w",
                                fill=self.DIM, font=f_body)
                 for slot in range(mat_visible):
                     idx = self._mat_scroll + slot
@@ -1798,7 +2038,7 @@ class Capsule:
             button(open_b, "打开资料夹", self.TEXT)
             button(back_b, "返回", self.TEXT)
             if self._toast:
-                cv.create_text(20, hh_now - 54, text=ellipsize(self._toast, f_body, self.W - 40), anchor="w",
+                cv.create_text(20, hh_now - 54, text=ellipsize(self._toast, f_body, self.SETTINGS_W - 40), anchor="w",
                                fill="#30D158", font=f_body)
 
         def draw_settings() -> None:
@@ -1815,11 +2055,11 @@ class Capsule:
             hh_now = hh_for_mode(m)
             cv.delete("all")
             for inset, fill in ((0.0, self.EDGE), (1.3, self.PILL)):
-                cv.create_polygon(_round_rect_pts(self.W, hh_now, inset, 22.0), smooth=False,
+                cv.create_polygon(_round_rect_pts(self.SETTINGS_W, hh_now, inset, 22.0), smooth=False,
                                   fill=fill, outline="")
             if m == 1:
                 cv.create_text(20, 26, text="设置", anchor="w", fill=self.TEXT, font=f_title)
-                cv.create_line(18, 48, self.W - 18, 48, fill=self.SEP)
+                cv.create_line(18, 48, self.SETTINGS_W - 18, 48, fill=self.SEP)
                 dlg_now = self.dialog_mode[0]
                 dlg_sub = (f"当前：双击唤醒连续对话 · 说「{self.dialog_wake_word} + 指令」才执行"
                            if dlg_now == "handsfree" else "当前：按住 Ctrl 说话，松手即识别")
@@ -1864,7 +2104,7 @@ class Capsule:
                 cur = self.dialog_mode[0]
                 wword = getattr(self, "dialog_wake_word", "小艺")
                 cv.create_text(20, 26, text="对话模式设置", anchor="w", fill=self.TEXT, font=f_title)
-                cv.create_line(18, 46, self.W - 18, 46, fill=self.SEP)
+                cv.create_line(18, 46, self.SETTINGS_W - 18, 46, fill=self.SEP)
                 for box, key, title, lines_txt in (
                     (DLG_OPT1_BOX, "handsfree", f"双击唤醒 · 叫「{wword}」连续对话", [
                         f"• 双击右 Ctrl 开启免提，每次指令开头必须说「{wword}」。",
@@ -1909,7 +2149,7 @@ class Capsule:
                 segs = int(info.get("segments", 0))
                 status = str(info.get("status") or "")
                 cv.create_text(20, 26, text="声纹锁", anchor="w", fill=self.TEXT, font=f_title)
-                cv.create_line(18, 48, self.W - 18, 48, fill=self.SEP)
+                cv.create_line(18, 48, self.SETTINGS_W - 18, 48, fill=self.SEP)
                 b = SPK_TOGGLE_BOX
                 cv.create_polygon(_round_rect_box_pts(b, 14.0), smooth=False, fill="#2C2C2E", outline=self.EDGE)
                 cv.create_text(b[0] + 18, b[1] + 16, text="只识别我的声音", anchor="w", fill=self.TEXT, font=f_title)
@@ -1940,14 +2180,14 @@ class Capsule:
                 cv.create_text(20, 236, text="超时/听不清自动当作你本人放行，不会卡在验证界面。",
                                anchor="nw", fill=self.DIM, font=f_body)
                 if self._toast:
-                    cv.create_text(20, 270, text=ellipsize(self._toast, f_body, self.W - 40), anchor="w",
+                    cv.create_text(20, 270, text=ellipsize(self._toast, f_body, self.SETTINGS_W - 40), anchor="w",
                                    fill="#30D158", font=f_body)
                 button(SPK_BACK_BOX, "返回设置", self.TEXT)
                 button(SPK_CLOSE_BOX, "关闭悬浮窗", self.TEXT)
                 return
             if m == 6:
                 cv.create_text(20, 26, text="模型配置", anchor="w", fill=self.TEXT, font=f_title)
-                cv.create_line(18, 48, self.W - 18, 48, fill=self.SEP)
+                cv.create_line(18, 48, self.SETTINGS_W - 18, 48, fill=self.SEP)
                 for box, title, sub in ((MOPT1_BOX, "语音模型配置", "语音识别 ASR：接口 / 协议 / Key / 模型"),
                                         (MOPT2_BOX, "操作模型配置", "操作电脑的规划模型：接口 / 协议 / Key / 模型 / 思考")):
                     cv.create_polygon(_round_rect_box_pts(box, 14.0), smooth=False,
@@ -1971,37 +2211,76 @@ class Capsule:
                 is_voice = (m == 7)
                 title = "语音模型配置" if is_voice else "操作模型配置"
                 cv.create_text(20, 26, text=title, anchor="w", fill=self.TEXT, font=f_title)
-                cv.create_line(18, 48, self.W - 18, 48, fill=self.SEP)
+                cv.create_line(18, 48, self.SETTINGS_W - 18, 48, fill=self.SEP)
                 for lab, ly, key in (("接口地址", 66, "base_url"), ("API Key", 182, "api_key"),
                                      ("模型名称", 238, "model")):
                     cv.create_text(20, ly, text=lab, anchor="w", fill=self.DIM, font=f_label)
                     w = ensure_entry(key)
-                    cv.create_window(20, ENTRY_YS[key], anchor="nw", width=self.W - 40, height=30, window=w)
+                    cv.create_window(20, ENTRY_YS[key], anchor="nw", width=self.SETTINGS_W - 40, height=30, window=w)
                 cv.create_text(20, 124, text="协议", anchor="w", fill=self.DIM, font=f_label)
                 plist = VOICE_PROTOCOLS if is_voice else TASK_PROTOCOLS
                 cur = self._form.get("protocol") or plist[0][0]
                 lab = next((p[1] for p in plist if p[0] == cur), cur)
-                cv.create_polygon(_round_rect_box_pts(PROTO_BOX, 13.0), smooth=False,
-                                  fill="#2C2C2E", outline=self.EDGE)
-                cv.create_text(34, (PROTO_BOX[1] + PROTO_BOX[3]) / 2, text=f"{lab}  ({cur})  ▾",
-                               anchor="w", fill=self.TEXT, font=f_body)
-                cv.create_text(20, 296, text="思考", anchor="w", fill=self.DIM, font=f_label)
-                on_thk = bool(self._form.get("thinking", False))
-                for box, word, sel in ((THK_OFF_BOX, "关", not on_thk), (THK_ON_BOX, "开", on_thk)):
-                    cv.create_polygon(_round_rect_box_pts(box, 12.0), smooth=False,
-                                      fill="#0A84FF" if sel else "#3A3A3C", outline="")
-                    cv.create_text((box[0] + box[2]) / 2, (box[1] + box[3]) / 2, text=word, anchor="center",
-                                   fill="#FFFFFF" if sel else self.TRACK, font=f_label)
-                cv.create_text(238, 320, text="（语音识别通常无此参数）" if is_voice else "（开=自适应：简单关/复杂中）",
-                               anchor="w", fill=self.DIM, font=f_body)
-                hint = ("火山协议支持边说边识别；其他协议松手后整句识别。接口地址填完整地址。"
-                        if is_voice else
-                        "接口地址填 API 基址（不含 /chat/completions）；DeepSeek 开=自适应（简单任务关思考、复杂任务 medium），"
-                        "关=全部关；其他协议开=模型默认，关=发 reasoning_effort=none。")
-                hy = 352
-                for ln in wrap_lines(hint, f_body, self.W - 40, 2):
-                    cv.create_text(20, hy, text=ln, anchor="w", fill=self.DIM, font=f_body)
-                    hy += 18
+                # Left small button cycles presets; right editable box lets user type ANY protocol code directly
+                cyc_b = (20, 132, 96, 166)
+                cv.create_polygon(_round_rect_box_pts(cyc_b, 11.0), smooth=False, fill="#2C2C2E", outline=self.EDGE)
+                cv.create_text(58, 149, text="选预设 ▾", anchor="center", fill=self.TEXT, font=f_body)
+                wp_e = ensure_entry("protocol")
+                cv.create_window(102, 132, anchor="nw", width=318, height=34, window=wp_e)
+                # Sync protocol entry into self._form["protocol"] live
+                cur_txt = wp_e.get().strip()
+                if cur_txt:
+                    self._form["protocol"] = cur_txt
+                if is_voice:
+                    hint = "语音识别不消耗思考强度参数。接口地址填完整 API 基址；火山协议支持边说边识别。"
+                    hy = 292
+                    for ln in wrap_lines(hint, f_body, self.SETTINGS_W - 40, 3):
+                        cv.create_text(20, hy, text=ln, anchor="w", fill=self.DIM, font=f_body)
+                        hy += 18
+                else:
+                    opts = _ui_effort_options()
+                    cur_eff = self._form.get("effort") or "auto"
+                    cv.create_text(20, 286, text="思考强度", anchor="w", fill=self.DIM, font=f_label)
+                    # Small re-probe button on the right of the label row
+                    re_box = (310, 276, 420, 300)
+                    cv.create_polygon(_round_rect_box_pts(re_box, 9.0), smooth=False, fill="#333336", outline=self.EDGE)
+                    cv.create_text(365, 288, text="重新检测接口", anchor="center", fill=self.TEXT, font=f_label)
+                    if self._eff_codes is None and not opts:
+                        cv.create_text(20, 320, text="正在连接接口实测可用档位…", anchor="w", fill=self.DIM, font=f_body)
+                        hy_next = 344
+                    elif self._eff_codes is not None and len(self._eff_codes) == 0:
+                        msg_no = self._eff_probe_msg or "该接口不支持思考强度参数，已不显示选项。"
+                        hy_next = 306
+                        for ln in wrap_lines(msg_no, f_body, self.SETTINGS_W - 40, 2):
+                            cv.create_text(20, hy_next, text=ln, anchor="w", fill=self.DIM, font=f_body)
+                            hy_next += 17
+                        hy_next += 8
+                    else:
+                        # Grid layout: fit up to 4 buttons per row dynamically based on count
+                        n_it = len(opts)
+                        cols = 4 if n_it == 4 else (3 if n_it >= 3 else max(1, n_it))
+                        w_b = 94.0 if cols == 4 else 128.0
+                        gap_b = 8.0
+                        xs = (440.0 - (cols * w_b + (cols - 1) * gap_b)) / 2.0
+                        max_r = (n_it + cols - 1) // cols
+                        for idx, (code, word) in enumerate(opts):
+                            r, c = divmod(idx, cols)
+                            bx = (xs + c * (w_b + gap_b), 306 + r * 33, xs + c * (w_b + gap_b) + w_b, 306 + r * 33 + 26)
+                            sel = (cur_eff == code)
+                            cv.create_polygon(_round_rect_box_pts(bx, 10.0), smooth=False,
+                                              fill="#0A84FF" if sel else "#333336", outline=self.EDGE)
+                            cv.create_text((bx[0] + bx[2]) / 2, (bx[1] + bx[3]) / 2, text=word, anchor="center",
+                                           fill="#FFFFFF" if sel else self.TEXT, font=f_label)
+                        hy_next = 306 + max_r * 33 + 10
+                        pm = self._eff_probe_msg or ""
+                        for ln in wrap_lines(pm, f_body, self.SETTINGS_W - 40, 2):
+                            cv.create_text(20, hy_next, text=ln, anchor="w", fill=self.DIM, font=f_body)
+                            hy_next += 16
+                    hy_next = max(hy_next + 4, 356)
+                    hint = "接口地址填 API 基址（不含 /chat/completions）；改接口或模型后可点「重新检测接口」自动匹配可用档位。"
+                    for ln in wrap_lines(hint, f_body, self.SETTINGS_W - 40, 2):
+                        cv.create_text(20, hy_next, text=ln, anchor="w", fill=self.DIM, font=f_body)
+                        hy_next += 16
                 if self._toast:
                     cv.create_text(20, hh_now - 52, text=ellipsize(self._toast, f_body, 286), anchor="w",
                                    fill="#30D158", font=f_body)
@@ -2013,15 +2292,15 @@ class Capsule:
             hint = ("输入常用名称、词组或句子，用标点或换行隔开；保存后识别时优先考虑。"
                     if m == 2 else "输入要它长期遵守的指令（每条一行）；保存后追加到底层记忆，不覆盖已有规则。")
             cv.create_text(20, 26, text=title, anchor="w", fill=self.TEXT, font=f_title)
-            cv.create_line(18, 48, self.W - 18, 48, fill=self.SEP)
+            cv.create_line(18, 48, self.SETTINGS_W - 18, 48, fill=self.SEP)
             hy = 62
-            for ln in wrap_lines(hint, f_body, self.W - 40, 2):
+            for ln in wrap_lines(hint, f_body, self.SETTINGS_W - 40, 2):
                 cv.create_text(20, hy, text=ln, anchor="w", fill=self.DIM, font=f_body)
                 hy += 18
             top = max(96, hy + 8)
             edit_h = max(40, (hh_now - 66) - top)
             ed = ensure_edit()
-            cv.create_window(20, top, anchor="nw", width=self.W - 40, height=edit_h, window=ed)
+            cv.create_window(20, top, anchor="nw", width=self.SETTINGS_W - 40, height=edit_h, window=ed)
             if self._toast:
                 cv.create_text(20, hh_now - 52, text=ellipsize(self._toast, f_body, 286), anchor="w",
                                fill="#30D158", font=f_body)
@@ -2167,6 +2446,35 @@ class Capsule:
                         set_active(False)
                         apply_geom(hh_for_mode(0))
                         snap = None
+                    elif isinstance(msg, dict) and msg.get("_eff_probe_result"):
+                        changed = True
+                        # Only apply if user is still on the planner model page and it's the latest probe
+                        if self._mode[0] == 8 and msg.get("_ts") == getattr(self, "_last_probe_ts", None):
+                            codes = msg.get("codes")
+                            st = msg.get("status")
+                            if codes is None:
+                                # Probe couldn't reach server: fall back to generic static list without hiding selector
+                                self._eff_codes = [c for c, _ in supported_efforts(self._form.get("protocol") or "deepseek")]
+                                self._eff_probe_msg = ("API Key 无效/未授权，显示通用档位" if st == "auth_error" else "接口暂连不上，显示通用档位（可点重测）")
+                            else:
+                                self._eff_codes = list(codes)
+                                if not codes:
+                                    self._eff_probe_msg = "该接口/模型不支持思考参数（已自动隐藏选项，运行时也不传思考字段）"
+                                    self._form["effort"] = "none_param"
+                                    self._form["thinking"] = False
+                                elif "off" not in codes:
+                                    self._eff_probe_msg = "实测完成：此接口不支持关闭思考，已只保留支持的档位"
+                                    if self._form.get("effort") not in codes:
+                                        self._form["effort"] = codes[0]
+                                        self._form["thinking"] = self._form["effort"] != "off"
+                                else:
+                                    self._eff_probe_msg = "实测完成：已只显示该接口支持的档位"
+                                    # keep current effort if still valid
+                                    valid_now = [o[0] for o in _ui_effort_options()]
+                                    if self._form.get("effort") not in valid_now:
+                                        self._form["effort"] = "auto"
+                                    self._form["thinking"] = self._form["effort"] != "off"
+                            draw()
                     elif isinstance(msg, dict) and msg.get("_open_settings_ext"):
                         snap = {"state": "listening", "heard": "", "reply": "托盘已打开设置"}
                         changed = True
@@ -2453,7 +2761,7 @@ VOICE_PROTOCOLS = [
 ]
 # (id, label, default API base URL, key env var for the Freefall planner)
 TASK_PROTOCOLS = [
-    ("openai-compatible", "OpenAI 兼容", "http://localhost:8000/v1", "OPENAI_COMPATIBLE_API_KEY"),
+    ("openai-compatible", "OpenAI 兼容（可自定义接口/模型/Key）", "http://localhost:8000/v1", "OPENAI_COMPATIBLE_API_KEY"),
     ("doubao-ark", "豆包 Seed（火山方舟）", "https://ark.cn-beijing.volces.com/api/v3", "OPENAI_COMPATIBLE_API_KEY"),
     ("deepseek", "DeepSeek 官方", "https://api.deepseek.com", "DEEPSEEK_API_KEY"),
     ("openai", "OpenAI", "https://api.openai.com/v1", "OPENAI_API_KEY"),
@@ -2463,6 +2771,37 @@ TASK_PROTOCOLS = [
     ("ollama", "本地 Ollama", "http://localhost:11434/v1", "OLLAMA_API_KEY"),
 ]
 _TASK_KEY_ENV = {p[0]: p[3] for p in TASK_PROTOCOLS}
+
+# Per-provider supported reasoning effort levels (label shown in settings UI).
+# Verified against DeepSeek official API (off/low/medium/high/xhigh/max all return HTTP 200).
+EFFORT_OPTIONS_BY_PROVIDER = {
+    "deepseek": [("off", "关"), ("low", "低"), ("medium", "中"), ("high", "高"), ("xhigh", "超高"), ("max", "极致")],
+    "doubao-ark": [("off", "关"), ("low", "低"), ("medium", "中"), ("high", "高")],
+    "openai": [("off", "关"), ("low", "低"), ("medium", "中"), ("high", "高")],
+    "openrouter": [("off", "关"), ("low", "低"), ("medium", "中"), ("high", "高")],
+    "openai-compatible": [("off", "关"), ("low", "低"), ("medium", "中"), ("high", "高")],
+    "ollama": [("off", "关"), ("low", "低"), ("medium", "中"), ("high", "高")],
+    "anthropic": [("off", "关"), ("auto", "模型默认")],
+    "gemini": [("off", "关"), ("auto", "模型默认")],
+}
+
+
+def supported_efforts(protocol: str, model: str = "") -> list[tuple[str, str]]:
+    """Return [(code, label), ...] of thinking levels supported by the chosen provider."""
+    p = (protocol or "").strip().lower()
+    if p == "deepseek":
+        return list(EFFORT_OPTIONS_BY_PROVIDER["deepseek"])
+    return list(EFFORT_OPTIONS_BY_PROVIDER.get(p, [("off", "关"), ("low", "低"), ("medium", "中"), ("high", "高")]))
+
+
+def effective_effort(cfg: dict) -> str:
+    """Read configured effort level ('off', 'low', 'medium', 'high', 'xhigh', 'max', or 'auto').
+    Falls back to legacy boolean `thinking` when `effort` key is absent."""
+    e = str(cfg.get("effort") or "").strip().lower()
+    if e:
+        return e
+    return "auto" if cfg.get("thinking", True) else "off"
+
 TASK_DEFAULT_MODELS = {
     "doubao-ark": "doubao-seed-2-2-turbo-261215",
     "openai-compatible": "", "deepseek": "deepseek-flash", "openai": "",
@@ -2516,6 +2855,20 @@ def save_voice_model(cfg: dict) -> dict:
     for k in ("protocol", "base_url", "model"):
         if k in cfg:
             out[k] = str(cfg[k] or "").strip()
+    # Allow user-typed protocol aliases; unknown custom protocols with a custom base_url use OpenAI-compatible transport
+    _aliases_p = {
+        "自定义": "openai-compatible", "自定义接口": "openai-compatible", "custom": "openai-compatible",
+        "兼容openai": "openai-compatible", "openai": "openai",
+        "豆包": "doubao-ark", "火山": "doubao-ark", "火山方舟": "doubao-ark",
+        "deepseek": "deepseek", "深度求索": "deepseek",
+        "claude": "anthropic", "anthropic": "anthropic", "gemini": "gemini", "谷歌": "gemini",
+        "ollama": "ollama", "本地": "ollama",
+    }
+    low_p = out["protocol"].lower()
+    if low_p in _aliases_p:
+        out["protocol"] = _aliases_p[low_p]
+    elif out["protocol"] not in _TASK_KEY_ENV:
+        out["protocol"] = "openai-compatible"
     out["api_key"] = str(cfg.get("api_key", "") or "").strip()
     out["thinking"] = bool(cfg.get("thinking", False))
     if out["protocol"] not in {p[0] for p in VOICE_PROTOCOLS}:
@@ -2530,7 +2883,7 @@ def save_voice_model(cfg: dict) -> dict:
 
 def _default_task_cfg() -> dict:
     return {"protocol": "deepseek", "base_url": "https://api.deepseek.com",
-            "model": "deepseek-flash", "api_key": "", "thinking": False}
+            "model": "deepseek-flash", "api_key": "", "thinking": True, "effort": "auto"}
 
 
 def load_task_model() -> dict:
@@ -2541,8 +2894,21 @@ def load_task_model() -> dict:
             cfg[k] = d[k]
     if "thinking" in d:
         cfg["thinking"] = bool(d["thinking"])
+    if isinstance(d.get("effort_options"), list):
+        cfg["effort_options"] = [str(x) for x in d["effort_options"]]
+    else:
+        cfg["effort_options"] = None
+    if isinstance(d.get("effort"), str) and d["effort"].strip():
+        cfg["effort"] = d["effort"].strip().lower()
+    else:
+        cfg["effort"] = "auto" if cfg["thinking"] else "off"
+    cfg["thinking"] = (cfg["effort"] != "off")
     if cfg["protocol"] not in _TASK_KEY_ENV:
-        cfg["protocol"] = "deepseek"
+        # Unknown/custom protocol configured by user: route to OpenAI-compatible transport so custom base_url works
+        if not str(cfg.get("base_url", "")).strip():
+            cfg["protocol"] = "deepseek"
+        else:
+            cfg["_proto_fallback"] = "openai-compatible"
     if not cfg["api_key"]:
         cfg["api_key"] = deepseek_key() if cfg["protocol"] == "deepseek" else ""
     return cfg
@@ -2554,9 +2920,34 @@ def save_task_model(cfg: dict) -> dict:
         if k in cfg:
             out[k] = str(cfg[k] or "").strip()
     out["api_key"] = str(cfg.get("api_key", "") or "").strip()
-    out["thinking"] = bool(cfg.get("thinking", False))
-    if out["protocol"] not in _TASK_KEY_ENV:
-        out["protocol"] = "deepseek"
+    eff = str(cfg.get("effort") or "").strip().lower()
+    if not eff:
+        eff = "auto" if cfg.get("thinking") else "off"
+    out["effort"] = eff
+    if isinstance(cfg.get("effort_options"), list):
+        allowed = [str(x) for x in cfg["effort_options"]]
+        out["effort_options"] = allowed
+        if not allowed:
+            out["effort"] = "none_param"
+            out["thinking"] = False
+        elif out["effort"] == "auto" and "off" not in allowed:
+            out["effort"] = "low" if "low" in allowed else allowed[0]
+            out["thinking"] = out["effort"] != "off"
+        elif out["effort"] != "auto" and out["effort"] not in allowed:
+            out["effort"] = allowed[0]
+            out["thinking"] = out["effort"] != "off"
+    else:
+        out["effort_options"] = None
+    _aliases_p = {
+        "自定义": "openai-compatible", "自定义接口": "openai-compatible", "custom": "openai-compatible",
+        "兼容openai": "openai-compatible", "豆包": "doubao-ark", "火山": "doubao-ark", "火山方舟": "doubao-ark",
+        "深度求索": "deepseek", "claude": "anthropic", "谷歌": "gemini", "本地": "ollama",
+    }
+    lp_s = out["protocol"].lower()
+    if lp_s in _aliases_p:
+        out["protocol"] = _aliases_p[lp_s]
+    elif out["protocol"] not in _TASK_KEY_ENV:
+        out["protocol"] = "openai-compatible" if out["base_url"] else "deepseek"
     try:
         TASK_CFG_FILE.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
         log(f"task model saved: {out['protocol']}:{out['model']} thinking={out['thinking']}")
@@ -3062,21 +3453,35 @@ def is_complex_task(text: str) -> bool:
         r"总结|规划|生成|创建|写一|帮我完成|计算)",
         re.I,
     )
-    return bool(heavy.search(s))
+    if heavy.search(s):
+        return True
+    # Visual grounding tasks (clicking specific video/cover/card position) need light reasoning (low)
+    visual = re.compile(
+        r"(播放.*视频|第[一二三四五六七八九十百0-9]+个|视频封面|点.*封面|第一个视频|动态.*视频|找.*卡片)", re.I
+    )
+    return bool(visual.search(s))
 
 
 def pick_effort(text: str, goal: str = "") -> str:
     cfg = load_task_model()
-    if not cfg.get("thinking"):
-        return "off"
+    eff_cfg = effective_effort(cfg)
+    opts = cfg.get("effort_options")  # None=unprobed, []=unsupported, list of supported codes
+    if eff_cfg == "none_param" or opts == []:
+        return "none_param"
+    if eff_cfg != "auto":
+        if isinstance(opts, list) and opts and eff_cfg not in opts:
+            return opts[0]
+        return eff_cfg
+    # Auto mode: if thinking cannot be disabled, run with low (first non-off level) instead of off
     basis = goal or text
-    # Strip context wrappers so history text never triggers heavy thinking
     if "【用户指令】" in basis:
         basis = basis.rsplit("【用户指令】", 1)[-1]
-    basis = re.split(r"【(?:自然回应|极速打包)", basis)[0]
+    basis = re.split(r"【(?:自然回应|极速)", basis)[0]
     m = re.findall(r"(?:用户的新指令[^：:\n]*|更新|用户(?:补充或更新|纠正))[：:]\s*([^\n]+)", basis)
     if m:
         basis = m[-1]
+    if isinstance(opts, list) and "off" not in opts:
+        return "low" if "low" in opts else opts[0]
     return "low" if is_complex_task(basis) else "off"
 
 
@@ -3097,32 +3502,28 @@ def live_env(materials_ok: bool = False, effort: str | None = None) -> dict:
         env[f"FREEFALL_{proto.upper().replace('-', '_')}_BASE_URL"] = base
     if key:
         env[_TASK_KEY_ENV.get(proto, "OPENAI_COMPATIBLE_API_KEY")] = key
-    # 思考开关：总关 = 全部关；总开 = DeepSeek 自适应（简单 off / 复杂 medium），
-    # 其他 OpenAI 兼容协议保留模型默认档位；volc-asr 等没有思考参数。
-    if "doubao" in model.lower() or "seed" in model.lower() or proto_raw == "doubao-ark":
-        want_thk = bool(cfg.get("thinking")) and effort not in ("off", None)
-        # Effort passed from launch() is explicit for THIS run; if caller left it None,
-        # still respect explicit thinking toggle but never run heavy reasoning by default.
-        if effort is None and not want_thk:
-            want_thk = False
-        env["FREEFALL_ARK_THINKING"] = "1" if want_thk else "0"
-        if want_thk:
-            env["FREEFALL_ARK_EFFORT"] = "low"
-        else:
+    chosen = (effort or "off").strip().lower()
+    env.pop("FREEFALL_THINK_NONE_PARAM", None)
+    if chosen == "none_param":
+        env["FREEFALL_THINK_NONE_PARAM"] = "1"
+        env["FREEFALL_DEEPSEEK_EFFORT"] = "off"
+        env["FREEFALL_ARK_THINKING"] = "0"
+    elif "doubao" in model.lower() or "seed" in model.lower() or proto_raw == "doubao-ark":
+        if chosen == "off":
+            env["FREEFALL_ARK_THINKING"] = "0"
             env.pop("FREEFALL_ARK_EFFORT", None)
+        else:
+            env["FREEFALL_ARK_THINKING"] = "1"
+            env["FREEFALL_ARK_EFFORT"] = chosen if chosen in ("low", "medium", "high") else "high"
     elif proto != "deepseek":
-        want_thinking = bool(cfg.get("thinking")) and effort not in ("off", None)
-        if not want_thinking:
+        if chosen == "off":
             env["FREEFALL_REASONING_EFFORT"] = "none"
+            env["FREEFALL_THINK_OFF"] = "1"
         else:
-            env["FREEFALL_REASONING_EFFORT"] = "low"
-    # DeepSeek 思考档（patch 的 providers/deepseek.py 读 FREEFALL_DEEPSEEK_EFFORT）：
-    # 极速模式：简单任务一律 thinking disabled（off）；复杂任务也只给 low，绝不默认 medium。
+            env["FREEFALL_REASONING_EFFORT"] = chosen
+            env.pop("FREEFALL_THINK_OFF", None)
     if proto == "deepseek":
-        if effort in ("off", "low", "medium"):
-            env["FREEFALL_DEEPSEEK_EFFORT"] = "low" if effort == "medium" else effort
-        else:
-            env["FREEFALL_DEEPSEEK_EFFORT"] = "off"
+        env["FREEFALL_DEEPSEEK_EFFORT"] = chosen if chosen in ("off", "low", "medium", "high", "xhigh", "max") else "off"
     # Isolated data folder: the live CLI gets its own tasks.sqlite, so runs
     # never see each other's queued tasks or pollute the brain's task list.
     env["FREEFALL_DATA_DIR"] = str(RUNS_DIR / "data")
@@ -5838,6 +6239,15 @@ def selftest() -> int:
     assert spoken_summary('say: "正在定位收藏夹"\n') == ""
     # v21: compact macro batching, no intermediate say narration, local settle/waitfor
     assert load_dialog_mode() in ("ptt", "handsfree")
+    assert [c for c, _ in supported_efforts("deepseek")] == ["off", "low", "medium", "high", "xhigh", "max"]
+    assert [c for c, _ in supported_efforts("doubao-ark")] == ["off", "low", "medium", "high"]
+    assert effective_effort({"effort": "high", "thinking": True}) == "high"
+    assert effective_effort({"thinking": False}) == "off"
+    # custom protocol entry normalization covered in save_task_model via _aliases_p
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    import effort_probe as _ep_mod
+    assert _ep_mod.payload_extra_for("deepseek", "max")["reasoning_effort"] == "max"
+    assert "thinking" not in _ep_mod.payload_extra_for("openai-compatible", "low")
     assert "极速执行铁律" in LIVE_PROGRESS_HINT and "settle" in LIVE_PROGRESS_HINT and "waitfor" in LIVE_PROGRESS_HINT
     assert spoken_summary('say: "好的，这就把 Word 正文改成宋体"\n') == ""
     assert spoken_summary('say: "好的，这就改字体"\nsay: "字体已经改成宋体了"\n') == "字体已经改成宋体了"

@@ -29,3 +29,4 @@ speaker_lock.json
 models/*.onnx
 speaker_lock_debug.log
 dialog_mode.json
+effort_caps.json

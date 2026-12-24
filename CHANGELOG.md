@@ -1,5 +1,26 @@
 # Changelog
 
+## v20 — Revision 2 (2026-12-24 night)
+
+- **Thinking effort per provider + live API capability auto-detection (`effort_probe.py`)**:
+  - Planner thinking is now configurable per level: DeepSeek official offers 关(off) / 低(low) / 中(medium) / 高(high) / 超高(xhigh) / 极致(max) (all verified HTTP 200 on DeepSeek API), plus 自动 (adaptive).
+  - **Auto-adapts to ANY third-party API**: a background probe measures which levels the user's endpoint actually accepts and shows ONLY supported buttons (API supports only low & high -> shows ONLY 低 and 高; API forbids disabling thinking -> hides 关/自动; model rejects thinking params entirely -> hides all effort buttons and omits thinking fields at runtime via `FREEFALL_THINK_NONE_PARAM=1`).
+  - "重新检测接口" re-probes anytime; results cached locally in `~/.freefall/effort_caps.json` (no API keys cached).
+
+- **Fully custom model endpoint configuration**:
+  - Protocol field is now an **editable text box** next to a "选预设 ▾" cycle button; users can type any protocol (e.g. `openai-compatible`, `deepseek`, `doubao-ark`, `anthropic`, `gemini` or Chinese aliases `豆包` / `自定义` / `火山方舟`) and fill custom base_url, model name and API key.
+
+- **Settings panel overflow fixed**:
+  - All settings/history panel frames now consistently use `SETTINGS_W = 440` (18px symmetric margins) matching option card coordinates; model settings panel height 520 so dynamic effort grids never overlap bottom buttons.
+
+- **Draggable grip bar & remembered position (resolution/DPI adaptive)**:
+  - Thick rounded grip bar between 设置 and 取消; hover shows `fleur` cursor, drag with left button moves the HUD; 停止/继续 moved into header to keep centre clear.
+  - Position persisted as work-area fraction in `~/.freefall/hud_state.json` (`pos_frac`), restoring across restarts and adapting proportionally to new resolutions/DPI, always clamped inside screen.
+
+- **Anti-loop & navigation**:
+  - `Ctrl+R` / `F5` allowed at most once per task unless user asked to refresh (stops `refresh -> scroll -> inspect` loops); suppressed refreshes are benign batch skips.
+  - `waitfor` also scans visible browser windows (`Chrome_WidgetWin_1`) via UIA when foreground is not the browser (e.g. right after background `open` of a URL).
+
 ## v20 — Final Revision (2026-12-24 evening)
 
 - **Default dialog mode -> Hold-to-talk (`ptt`)**:

@@ -8,7 +8,7 @@ $VoiceDir = Join-Path $env:USERPROFILE ".zcode\tools\freefall-voice"
 $McpDir   = Join-Path $env:USERPROFILE ".zcode\tools\freefall-mcp"
 $CfgDir   = Join-Path $env:USERPROFILE ".config\freefall"
 New-Item -ItemType Directory -Force -Path $VoiceDir, $McpDir, $CfgDir | Out-Null
-foreach ($f in @("freefall_voice.py", "speaker_lock.py", "tray_app.py", "freefall_patched.py", "volc_asr.py", "ydive.ico")) {
+foreach ($f in @("freefall_voice.py", "speaker_lock.py", "tray_app.py", "freefall_patched.py", "volc_asr.py", "ydive.ico", "effort_probe.py")) {
     Copy-Item (Join-Path $ScriptsSrc $f) $VoiceDir -Force
 }
 $patchSrc = Join-Path $ScriptsSrc "freefall_patch"
