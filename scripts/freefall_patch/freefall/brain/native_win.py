@@ -71,6 +71,7 @@ _SHELL_SPECIAL = {
     "这台电脑": "shell:MyComputerFolder",
     "我的电脑": "shell:MyComputerFolder",
     "电脑": "shell:MyComputerFolder",
+    "小电脑": "shell:MyComputerFolder",
     "this pc": "shell:MyComputerFolder",
     "my computer": "shell:MyComputerFolder",
     "computer": "shell:MyComputerFolder",
@@ -506,19 +507,32 @@ def _resolve_exe_candidates(cands) -> str | None:
 
 
 def resolve_open_target(target: str) -> tuple[str, str]:
-    s = " ".join((target or "").split()).strip('"“”')
+    s = " ".join((target or "").split()).strip('"“”').rstrip("。！？.!?").strip()
     if not s:
         raise ValueError('open needs a target, e.g. open "https://example.com" or open "桌面/data"')
     if s.lower() in _SHELL_SPECIAL:
         res_s = _SHELL_SPECIAL[s.lower()]
         return ("folder" if res_s.startswith("shell:") is False else "special"), res_s
-    # Single drive letter like C盘 / C: -> open the drive root
-    m_drv = re.fullmatch(r"([a-zA-Z])\s*(?:盘|:|：)(?:[\\/])?", s)
+    # Drive root like C盘 / C: / 我的C盘 / 此电脑的C盘 / 本地磁盘 (C:) -> open drive root
+    m_drv = re.fullmatch(
+        r"(?:我的|此电脑的?|这台电脑的?|电脑里的?|本地磁盘)?\s*([a-zA-Z])\s*(?:盘|:|：)(?:[\\/])?",
+        s,
+    ) or re.fullmatch(
+        r"本地磁盘\s*[（(]\s*([a-zA-Z])\s*[:：]\s*[)）]",
+        s,
+    )
     if m_drv:
         drive = m_drv.group(1).upper() + ":\\"
         if os.path.isdir(drive):
             return "folder", drive
     if re.match(r"^(https?://|mailto:|shell:)", s, re.I):
+        import urllib.parse as _up
+        # Encode non-ASCII query/path (e.g. Chinese keywords) so os.startfile opens cleanly
+        if not s.lower().startswith("shell:") and any(ord(ch) > 127 for ch in s):
+            parts_u = _up.urlsplit(s)
+            path_u = _up.quote(parts_u.path, safe="/%:@-._~!$&'()*+,;=")
+            q_u = _up.quote(parts_u.query, safe="=&%/?@:+,;-._~")
+            s = _up.urlunsplit((parts_u.scheme, parts_u.netloc, path_u, q_u, parts_u.fragment))
         return "url", s
     if re.match(r"^www\.", s, re.I):
         return "url", "https://" + s
@@ -595,6 +609,27 @@ def _force_foreground(hwnd: int) -> None:
             _user32.AttachThreadInput(cur_tid, fg_tid, False)
         time.sleep(0.08)
 
+
+
+def _is_drive_root_title(title: str, drive_letter: str) -> bool:
+    """True ONLY for a root drive window title like '本地磁盘 (C:)' / 'C:' / '系统 (C:)' / 'Local Disk (C:)'.
+
+    Never match folder windows whose full path happens to contain 'c:'!
+    """
+    t = (title or "").strip().lower()
+    dl = drive_letter.lower()  # e.g. 'c:'
+    if not t:
+        return False
+    # Exact drive letter forms
+    if t == dl or t == dl.rstrip(":"):
+        return True
+    # Parenthesized drive letter at the end: "本地磁盘 (C:)", "系统(C:)", "Local Disk (C:)"
+    if re.search(r"[（(]\s*" + re.escape(dl) + r"\s*[)）]$", t):
+        return True
+    # Bare Chinese drive root: "C盘" / "c 盘"
+    if re.fullmatch(re.escape(drive_letter[0].lower()) + r"\s*盘", t):
+        return True
+    return False
 
 def _explorer_titles() -> dict[int, str]:
     return {w["hwnd"]: w["title"] for w in explorer_windows()}
@@ -687,11 +722,16 @@ def shell_open(target: str, dry_run: bool = False) -> str:
     # --- Special folders: This PC, Recycle Bin, Control Panel, Desktop/Downloads/Documents ---
     if kind == "special" or (kind == "folder" and os.path.isdir(res)):
         is_this_pc = res.lower() == "shell:mycomputerfolder"
+        # Drive root like C:\ has basename "c:" while Explorer titles it "本地磁盘 (C:)" or "C:"
+        is_drive_root = bool(re.fullmatch(r"[a-zA-Z]:\\", res))
+        drive_letter = res[0].upper() + ":" if is_drive_root else ""
         before_exp = _explorer_titles()
         if is_this_pc:
             existing = [(h, t) for h, t in before_exp.items() if _is_this_pc_title(t)]
         elif low in ("回收站", "recycle bin"):
             existing = [(h, t) for h, t in before_exp.items() if "回收站" in t]
+        elif is_drive_root:
+            existing = [(h, t) for h, t in before_exp.items() if _is_drive_root_title(t, drive_letter)]
         else:
             want_t = os.path.basename(os.path.normpath(res)).lower()
             existing = [
@@ -713,6 +753,8 @@ def shell_open(target: str, dry_run: bool = False) -> str:
                 news = [(h, t) for h, t in cur.items() if (h not in before_exp and _is_this_pc_title(t))]
             elif low in ("回收站", "recycle bin"):
                 news = [(h, t) for h, t in cur.items() if (h not in before_exp and "回收站" in t)]
+            elif is_drive_root:
+                news = [(h, t) for h, t in cur.items() if h not in before_exp and _is_drive_root_title(t, drive_letter)]
             else:
                 want_t = os.path.basename(os.path.normpath(res)).lower()
                 news = [(h, t) for h, t in cur.items() if h not in before_exp and want_t in t.lower()]

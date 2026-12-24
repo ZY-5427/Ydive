@@ -1,5 +1,5 @@
-# Freefall 用户配置（规划模型 + 决策器）
-# 规划模型：DeepSeek 官方接口的视觉 Flash；决策/安全检查用本地离线规则
+# Freefall user config (installed to ~/.config/freefall/config.toml if not already present)
+# Planner: DeepSeek vision flash; decider: local offline rules; compact token budget for fast batches
 provider = "deepseek:deepseek-flash"
 decider = "local"
-max_tokens = 32000
+max_tokens = 16000

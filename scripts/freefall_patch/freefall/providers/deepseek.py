@@ -32,7 +32,7 @@ class DeepSeekProvider(OpenAICompatibleProvider):
         # (off/low/medium/high/xhigh/max; default low). max_tokens is raised
         # in config.toml so reasoning + command lines both fit.
         import os
-        effort = os.environ.get("FREEFALL_DEEPSEEK_EFFORT", "medium").strip().lower()
+        effort = os.environ.get("FREEFALL_DEEPSEEK_EFFORT", "off").strip().lower()
         if effort in ("", "off", "none", "disabled"):
             p["thinking"] = {"type": "disabled"}
         else:

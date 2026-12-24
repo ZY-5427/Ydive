@@ -48,6 +48,14 @@ try:
 except Exception:
     _speaker_lock = None
 
+try:
+    import tray_app as _tray_app
+except Exception:
+    _tray_app = None
+
+WAKE_EVENT_NAME = "Local\\YdiveVoiceWake"
+WM_TRAY_QUIT_MSG = 0x8000 + 177
+
 HOME = pathlib.Path.home()
 KEY_CONFIG = HOME / ".zcode" / "tools" / "deepseek-search-mcp" / "config.json"
 START_BRAIN = HOME / ".zcode" / "tools" / "freefall-mcp" / "start_freefall_brain.py"
@@ -185,7 +193,7 @@ TAP_MAX = 0.35      # a press shorter than this counts as a tap
 DOUBLE_GAP = 0.50   # max gap between two tap-ups to form a double-click
 DOUBLE_COOLDOWN = 1.2  # after a double-tap fires, ignore new double-taps briefly (no bounce)
 CONTEXT_TTL = float(os.environ.get("FREEFALL_CONTEXT_TTL", "300"))  # short-term memory window (seconds)
-TASK_HISTORY_MAX = int(os.environ.get("FREEFALL_TASK_HISTORY_MAX", "20"))  # keep last N completed tasks
+TASK_HISTORY_MAX = int(os.environ.get("FREEFALL_TASK_HISTORY_MAX", "5"))  # keep last N completed tasks
 RE_CORRECTION = re.compile(
     r"不对|错了|不是|别|不要|不用|重来|重新|改|纠正|应该是|我是说|刚才|上一条|上一个|你搞|你怎么|不是让")
 CAPSULE_RECT = [0, 0, 0, 0]  # screen rect of the HUD; clicks inside it are UI, not "user takeover"
@@ -256,6 +264,18 @@ kernel32.OpenProcess.restype = ctypes.c_void_p
 kernel32.QueryFullProcessImageNameW.argtypes = [ctypes.c_void_p, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
 kernel32.QueryFullProcessImageNameW.restype = wt.BOOL
 kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+kernel32.GetCurrentThreadId.argtypes = []
+kernel32.GetCurrentThreadId.restype = wt.DWORD
+kernel32.OpenEventW.argtypes = [wt.DWORD, wt.BOOL, wt.LPCWSTR]
+kernel32.OpenEventW.restype = ctypes.c_void_p
+kernel32.CreateEventW.argtypes = [ctypes.c_void_p, wt.BOOL, wt.BOOL, wt.LPCWSTR]
+kernel32.CreateEventW.restype = ctypes.c_void_p
+kernel32.SetEvent.argtypes = [ctypes.c_void_p]
+kernel32.SetEvent.restype = wt.BOOL
+kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, wt.DWORD]
+kernel32.WaitForSingleObject.restype = wt.DWORD
+user32.PostThreadMessageW.argtypes = [wt.DWORD, wt.UINT, wt.WPARAM, wt.LPARAM]
+user32.PostThreadMessageW.restype = wt.BOOL
 kernel32.GetModuleHandleW.argtypes = [wt.LPCWSTR]
 kernel32.GetModuleHandleW.restype = ctypes.c_void_p
 kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wt.BOOL, wt.LPCWSTR]
@@ -315,13 +335,16 @@ DIALOG_MODE_FILE = pathlib.Path.home() / ".freefall" / "dialog_mode.json"
 
 
 def load_dialog_mode() -> str:
-    """'handsfree' (double-tap wake continuous), 'ptt' (hold-to-talk) or 'xiaoyi' (wake-word gated)."""
+    """Dialog mode: 'ptt' (hold Right Ctrl to talk — DEFAULT), 'handsfree'/'xiaoyi' (double-tap wake + wake word).
+
+    Default is 'ptt' (长按 Ctrl 说话) unless the user explicitly switched to double-tap
+    hands-free mode in settings (persisted in dialog_mode.json)."""
     try:
         d = json.loads(DIALOG_MODE_FILE.read_text(encoding="utf-8"))
-        m = str(d.get("mode", "handsfree"))
+        m = str(d.get("mode", "ptt")).strip().lower()
         return "handsfree" if m in ("handsfree", "xiaoyi") else "ptt"
     except Exception:
-        return "handsfree"
+        return "ptt"
 
 
 def save_dialog_mode(mode: str) -> str:
@@ -470,9 +493,10 @@ class Capsule:
     and the last 10 voice utterances (time + text). Never steals focus
     (WS_EX_NOACTIVATE); render(None) hides it."""
 
-    W, H = 440, 180
+    W, H = 400, 142
     EXPANDED_H = 560
-    SETTINGS_H = 396
+    SETTINGS_W = 440
+    SETTINGS_H = 444
     SPK_PANEL_H = 340
     DLG_PANEL_H = 392
     VOICE_PANEL_H = 500
@@ -525,6 +549,8 @@ class Capsule:
         self.load_task_model = None    # () -> dict
         self.save_task_model = None    # (dict) -> dict
         self.spk_state = None          # () -> dict
+        self.auto_start_state = None   # () -> bool
+        self.set_auto_start = None     # (enabled: bool) -> tuple[bool, str]
         self._mode = [0]
         self.dialog_mode = [load_dialog_mode()]
         self.dialog_wake_word = load_wake_word()
@@ -538,6 +564,10 @@ class Capsule:
 
     def close_settings_now(self) -> None:
         self._q.put({"_close_settings": True, "state": None, "heard": "", "reply": ""})
+
+    def open_settings_ext(self) -> None:
+        """External (tray menu / desktop shortcut) request to show settings card."""
+        self._q.put({"_open_settings_ext": True})
 
     def render(self, snap: "dict | None") -> None:
         self._q.put(dict(snap) if snap is not None else None)
@@ -584,7 +614,7 @@ class Capsule:
                 _x, bottom = screen_layout(self.MINI_W)
                 return hh, max(0, bottom - hh)
             hh = self.EXPANDED_H if exp else self.H
-            _x, bottom = screen_layout()
+            _x, bottom = screen_layout(self.SETTINGS_W if exp else self.W)
             return hh, max(0, bottom - hh)
 
         def hh_for_mode(m: int) -> int:
@@ -614,7 +644,8 @@ class Capsule:
 
         def apply_geom(hh_now: int) -> None:
             mini_now = self._mini[0] and self._mode[0] == 0
-            w_now = self.MINI_W if mini_now else self.W
+            wide_now = (self._mode[0] != 0) or (self._expanded[0] and self._mode[0] == 0)
+            w_now = self.MINI_W if mini_now else (self.SETTINGS_W if wide_now else self.W)
             x_now, bottom_now = screen_layout(w_now)
             yy2 = max(0, bottom_now - hh_now)
             root.geometry(f"{w_now}x{hh_now}+{x_now}+{yy2}")
@@ -658,7 +689,8 @@ class Capsule:
         OPT3_BOX = (18, 193, 422, 235)
         OPT4_BOX = (18, 240, 422, 282)
         OPT5_BOX = (18, 287, 422, 329)
-        SET_CLOSE_BOX = (330, 350, 422, 384)
+        OPT6_BOX = (18, 336, 422, 378)
+        SET_CLOSE_BOX = (338, 396, 422, 426)
         DLG_OPT1_BOX = (18, 56, 422, 200)
         DLG_OPT2_BOX = (18, 208, 422, 330)
         DLG_BACK_BOX = (20, 344, 140, 376)
@@ -1120,6 +1152,14 @@ class Capsule:
                     open_materials()
                 elif _hit(OPT5_BOX, px, py):
                     open_speaker_page()
+                elif _hit(OPT6_BOX, px, py):
+                    cur_on = bool(self.auto_start_state()) if callable(self.auto_start_state) else False
+                    if callable(self.set_auto_start):
+                        ok_s, err_s = self.set_auto_start(not cur_on)
+                        self._toast = ("开机自启动已" + ("开启" if not cur_on else "关闭")) if ok_s else ("设置失败：" + err_s[:20])
+                    else:
+                        self._toast = "自启动模块不可用"
+                    draw()
                 elif _hit(SET_CLOSE_BOX, px, py):
                     close_settings()
                 return
@@ -1270,7 +1310,7 @@ class Capsule:
                     apply_geom(hh_for_mode(0))
                     draw()
                 return
-            if _hit((self.W - 116, 8, self.W - 84, 44), px, py):
+            if (self._expanded[0] and _hit((self.W - 116, 8, self.W - 84, 44), px, py)) or (not self._expanded[0] and _hit((self.W - 92, 6, self.W - 72, 34), px, py)):
                 # v16 minimize: collapse to the tiny pill (remembered across restarts)
                 self._mini[0] = True
                 save_hud_minimized(True)
@@ -1278,12 +1318,18 @@ class Capsule:
                 apply_geom(hh_for_mode(0))
                 draw()
                 return
-            if _hit(self.CHEV_BOX, px, py):
+            if (self._expanded[0] and _hit(self.CHEV_BOX, px, py)) or (not self._expanded[0] and _hit((self.W - 30, 6, self.W - 4, 36), px, py)):
                 self._expanded[0] = not self._expanded[0]
                 apply_geom(hh_for_mode(0))
                 draw()
                 return
-            gear, tb, cb = nbtn_boxes(hh_for_mode(0))
+            if not self._expanded[0]:
+                wc = self.W
+                gear = (14, 114, 82, 137)
+                cb = (wc - 82, 114, wc - 14, 137)
+                tb = (wc // 2 - 30, 114, wc // 2 + 30, 137)
+            else:
+                gear, tb, cb = nbtn_boxes(hh_for_mode(0))
             if _hit(gear, px, py):
                 open_settings_main()
                 return
@@ -1305,7 +1351,7 @@ class Capsule:
             if m == 1:
                 over = (_hit(OPT0_BOX, px, py) or _hit(OPT1_BOX, px, py) or _hit(OPT2_BOX, px, py)
                         or _hit(OPT3_BOX, px, py) or _hit(OPT4_BOX, px, py) or _hit(OPT5_BOX, px, py)
-                        or _hit(SET_CLOSE_BOX, px, py))
+                        or _hit(OPT6_BOX, px, py) or _hit(SET_CLOSE_BOX, px, py))
             elif m == 4:
                 add_b, open_b, back_b = mat_boxes(hh_for_mode(4))
                 over = _hit(add_b, px, py) or _hit(open_b, px, py) or _hit(back_b, px, py)
@@ -1349,6 +1395,12 @@ class Capsule:
                 cur = snap
                 if self._mini[0]:
                     over = _hit(self.MINI_RESTORE_BOX, px, py)
+                elif not self._expanded[0]:
+                    wc = self.W
+                    over = (_hit((wc - 28, 6, wc - 4, 40), px, py) or _hit((14, 114, 82, 137), px, py)
+                            or _hit((wc - 82, 114, wc - 14, 137), px, py)
+                            or (cur is not None and cur.get("toggle") in ("stop", "resume")
+                                and _hit((wc // 2 - 30, 114, wc // 2 + 30, 137), px, py)))
                 else:
                     gear, tb, cb = nbtn_boxes(hh_for_mode(0))
                     over = (_hit(self.CHEV_BOX, px, py) or _hit(gear, px, py) or _hit(cb, px, py)
@@ -1539,12 +1591,16 @@ class Capsule:
                 if avail > 50:
                     cv.create_text(px, 27, text="· " + ellipsize(prog, f_body, avail),
                                    anchor="w", fill=self.TRACK, font=f_body)
-            # v16: minimize dash left of the timer (click -> tiny pill)
-            cv.create_line(self.W - 106, 26, self.W - 94, 26, fill=self.TRACK, width=2)
-            cv.create_text(self.W - 56, 27, text=fmt_time(elapsed), anchor="e", fill=self.TRACK, font=f_time)
-            cv.create_text(self.W - 24, 25, text="▴" if self._expanded[0] else "▾", anchor="center",
-                           fill=self.TEXT if self._expanded[0] else self.TRACK, font=f_title)
-            cv.create_line(18, 48, self.W - 18, 48, fill=self.SEP)
+            if not self._expanded[0]:
+                cv.create_line(self.W - 88, 26, self.W - 78, 26, fill=self.TRACK, width=2)
+                cv.create_text(self.W - 42, 26, text=fmt_time(elapsed), anchor="e", fill=self.TRACK, font=f_time)
+                cv.create_text(self.W - 18, 25, text="▾", anchor="center", fill=self.TRACK, font=f_title)
+                cv.create_line(14, 40, self.W - 14, 40, fill=self.SEP)
+            else:
+                cv.create_line(self.W - 106, 26, self.W - 94, 26, fill=self.TRACK, width=2)
+                cv.create_text(self.W - 56, 27, text=fmt_time(elapsed), anchor="e", fill=self.TRACK, font=f_time)
+                cv.create_text(self.W - 24, 25, text="▴", anchor="center", fill=self.TEXT, font=f_title)
+                cv.create_line(18, 48, self.W - 18, 48, fill=self.SEP)
 
             heard = snap.get("heard") or ""
             reply = snap.get("reply") or ""
@@ -1552,26 +1608,32 @@ class Capsule:
             toggle = snap.get("toggle")
 
             if not self._expanded[0]:
-                cv.create_text(20, 70, text="你", anchor="w", fill=self.DIM, font=f_label)
-                cv.create_text(44, 70, text=ellipsize(heard, f_body, body_w) or "…", anchor="w",
+                w_c = self.W
+                bw_c = w_c - 58
+                cv.create_text(16, 55, text="你", anchor="w", fill=self.DIM, font=f_label)
+                cv.create_text(38, 55, text=ellipsize(heard, f_body, bw_c) or "…", anchor="w",
                                fill=self.TEXT if heard else self.SEP, font=f_body)
-                cv.create_text(20, 96, text="AI", anchor="w", fill=self.DIM, font=f_label)
-                cv.create_text(44, 96, text=ellipsize(reply, f_body, body_w) or "…", anchor="w",
+                cv.create_text(16, 75, text="AI", anchor="w", fill=self.DIM, font=f_label)
+                cv.create_text(38, 75, text=ellipsize(reply, f_body, bw_c) or "…", anchor="w",
                                fill=self.TEXT if reply else self.SEP, font=f_body)
                 action = snap.get("action") or ""
-                cv.create_text(20, 122, text="▸", anchor="w", fill=self.TRACK if action else self.SEP, font=f_body)
+                cv.create_text(16, 95, text="▸", anchor="w", fill=self.TRACK if action else self.SEP, font=f_body)
                 if action:
                     step = snap.get("step") or 0
-                    line = action + (f"  ·  第 {step} 步" if step else "")
-                    cv.create_text(44, 121, text=ellipsize(line, f_body, body_w), anchor="w",
+                    line = action + (f" · {step}" if step else "")
+                    cv.create_text(38, 95, text=ellipsize(line, f_body, bw_c), anchor="w",
                                    fill=self.TRACK, font=f_body)
                 else:
-                    cv.create_text(44, 121, text="—", anchor="w", fill=self.SEP, font=f_body)
-                cv.create_line(18, 134, self.W - 18, 134, fill=self.SEP)
-                button(gear, "⚙ 设置", self.TRACK)
+                    cv.create_text(38, 95, text="—", anchor="w", fill=self.SEP, font=f_body)
+                cv.create_line(14, 108, w_c - 14, 108, fill=self.SEP)
+                # Compact bottom buttons aligned to 400px width
+                b_g = (14, 114, 82, 137)
+                b_t = (w_c // 2 - 30, 114, w_c // 2 + 30, 137)
+                b_c = (w_c - 82, 114, w_c - 14, 137)
+                button(b_g, "设置", self.TRACK)
                 if toggle in ("stop", "resume"):
-                    button(tb, "停止" if toggle == "stop" else "继续", self.TEXT)
-                button(cb, "取消", "#FF9F0A")
+                    button(b_t, "停止" if toggle == "stop" else "继续", self.TEXT)
+                button(b_c, "取消", "#FF9F0A")
                 return
 
             # ---- expanded floating panel ----
@@ -1761,18 +1823,27 @@ class Capsule:
                 dlg_now = self.dialog_mode[0]
                 dlg_sub = (f"当前：双击唤醒连续对话 · 说「{self.dialog_wake_word} + 指令」才执行"
                            if dlg_now == "handsfree" else "当前：按住 Ctrl 说话，松手即识别")
+                try:
+                    as_on = bool(self.auto_start_state()) if callable(self.auto_start_state) else False
+                except Exception:
+                    as_on = False
                 for box, title, sub in ((OPT0_BOX, "对话模式", dlg_sub),
                                         (OPT1_BOX, "语音特化", "常用名字 / 词组，识别时优先考虑"),
                                         (OPT2_BOX, "操作记忆", "长期指令，保存追加到底层记忆"),
                                         (OPT3_BOX, "模型配置", "语音识别模型 + 操作规划模型"),
                                         (OPT4_BOX, "资料夹", "个人资料：平时不读，说「从资料夹…」才读"),
-                                        (OPT5_BOX, "声纹锁", "只认你的声音：旁人说话不执行、不打断")):
+                                        (OPT5_BOX, "声纹锁", "只认你的声音：旁人说话不执行、不打断"),
+                                        (OPT6_BOX, "开机自启动", f"当前：{'已开启 · 开机后台自动运行' if as_on else '已关闭 · 手动双击图标启动'}")):
                     cv.create_polygon(_round_rect_box_pts(box, 11.0), smooth=False,
                                       fill="#2C2C2E", outline=self.EDGE)
                     cv.create_text(box[0] + 18, box[1] + 13, text=title, anchor="w",
                                    fill=self.TEXT, font=f_title)
                     cv.create_text(box[0] + 18, box[1] + 30, text=ellipsize(sub, f_body, 330), anchor="w",
                                    fill=self.DIM, font=f_body)
+                    if box == OPT6_BOX:
+                        pill_c = "#30D158" if as_on else self.TRACK
+                        cv.create_text(box[2] - 52, box[1] + 13, text="● 开启" if as_on else "○ 关闭",
+                                       anchor="w", fill=pill_c, font=f_body)
                     cv.create_text(box[2] - 20, (box[1] + box[3]) / 2, text="›", anchor="center",
                                    fill=self.TRACK, font=f_title)
                 try:
@@ -1781,8 +1852,12 @@ class Capsule:
                 except Exception:
                     nt = nr = 0
                 nm = len(list_materials())
-                cv.create_text(20, 342, text=ellipsize(f"语音特化 {nt} · 记忆 {nr} · 资料夹 {nm}", f_body, 290),
-                               anchor="w", fill=self.TRACK, font=f_body)
+                if self._toast:
+                    cv.create_text(20, 411, text=ellipsize(self._toast, f_body, 300),
+                                   anchor="w", fill="#30D158", font=f_body)
+                else:
+                    cv.create_text(20, 411, text=ellipsize(f"语音特化 {nt} · 记忆 {nr} · 资料夹 {nm} · 托盘中常驻", f_body, 300),
+                                   anchor="w", fill=self.TRACK, font=f_body)
                 button(SET_CLOSE_BOX, "关闭", self.TEXT)
                 return
             if m == 13:
@@ -1798,8 +1873,8 @@ class Capsule:
                         "• 单击右 Ctrl 暂停/继续；双击右 Ctrl 关闭。",
                         f"• 唤醒词可在 dialog_mode.json 中改（交给 Agent 改）。",
                     ]),
-                    (DLG_OPT2_BOX, "ptt", "按住说话 · 旧版经典模式", [
-                        "• 按住右 Ctrl 才收音，松手执行；不按绝不听。",
+                    (DLG_OPT2_BOX, "ptt", "按住说话 · 长按右 Ctrl（默认）", [
+                        "• 默认模式：按住右 Ctrl 收音，松手立即识别执行。",
                         "• 按下会立即暂停正在跑的任务并听你的新指令。",
                         "• 轻点一下右 Ctrl 暂停/继续；双击右 Ctrl 关闭。",
                     ]),
@@ -2092,6 +2167,10 @@ class Capsule:
                         set_active(False)
                         apply_geom(hh_for_mode(0))
                         snap = None
+                    elif isinstance(msg, dict) and msg.get("_open_settings_ext"):
+                        snap = {"state": "listening", "heard": "", "reply": "托盘已打开设置"}
+                        changed = True
+                        open_settings_main()
                     else:
                         snap = msg
                     changed = True
@@ -2375,6 +2454,7 @@ VOICE_PROTOCOLS = [
 # (id, label, default API base URL, key env var for the Freefall planner)
 TASK_PROTOCOLS = [
     ("openai-compatible", "OpenAI 兼容", "http://localhost:8000/v1", "OPENAI_COMPATIBLE_API_KEY"),
+    ("doubao-ark", "豆包 Seed（火山方舟）", "https://ark.cn-beijing.volces.com/api/v3", "OPENAI_COMPATIBLE_API_KEY"),
     ("deepseek", "DeepSeek 官方", "https://api.deepseek.com", "DEEPSEEK_API_KEY"),
     ("openai", "OpenAI", "https://api.openai.com/v1", "OPENAI_API_KEY"),
     ("anthropic", "Anthropic Claude", "https://api.anthropic.com/v1", "ANTHROPIC_API_KEY"),
@@ -2384,6 +2464,7 @@ TASK_PROTOCOLS = [
 ]
 _TASK_KEY_ENV = {p[0]: p[3] for p in TASK_PROTOCOLS}
 TASK_DEFAULT_MODELS = {
+    "doubao-ark": "doubao-seed-2-2-turbo-261215",
     "openai-compatible": "", "deepseek": "deepseek-flash", "openai": "",
     "anthropic": "", "gemini": "", "openrouter": "", "ollama": "",
 }
@@ -2709,64 +2790,17 @@ def compose_task(text: str) -> str:
 
 
 LIVE_PROGRESS_HINT = (
-    "\n\n【自然回应 + 界面播报】每轮第一行先写一句自然回应的 say，像人接话一样确认要做的事："
-    "复述关键对象和目标，10–25 个字、一句话，例如 say \"好的，这就把 Word 正文改成宋体\"、"
-    "say \"好的，我先打开 Edge 查三体\"；不要用「正在/马上/准备/先」开头，也不要长篇解释。"
-    "之后每做一步动作前再用一行 say 播报进度：以「正在」开头、不超过 12 个字，说清具体对象，"
-    "例如 say \"正在打开 Edge\"、say \"正在定位收藏夹\"；然后写动作命令行。"
-    "自然回应会留在「AI」行给你和用户看，最后仍用 done 总结。"
-    "\n【防重复】启动应用或打开网页前先看当前屏幕/任务栏：如果它已经打开，就直接切换过去，"
-    "禁止再次启动同一个应用/浏览器窗口；需要新开应用时优先点击任务栏上已有的图标"
-    "（例如屏幕左下角 Win 图标右边紧挨着的 Edge 图标），不要动辄用 Win 搜索；"
-    "动作后系统会自动等画面变化（约 0.6–1.2 秒，界面一动就立刻进下一轮）；需要额外等待时 wait 最多 500 毫秒一次，"
-    "不要写 wait 1500/2000/2500；没明确失败不要重发同一组操作。"
-    "\n【效率原则：质量高、速度快】每一步先选最快且可靠的路径，能确定性完成就别截图逐格点："
-    "元素编号命令 press #N / click #N / type #N / focus #N ＞ 原生快命令（open / window / clipboard / web）"
-    "＞ 键盘快捷键/菜单 ＞ click x y / inspect 放大网格兜底；"
-    "动作后快速核对结果（下一轮截图/元素列表/页面/反馈），正确第一，一次没中就换方法重定位，禁止重复同一坐标。"
-    "\n【原生快命令】开文件夹/文件/网址/应用用 open（如 open \"桌面/data\"、open \"https://xxx\"、open \"微信\"）；"
-    "切到已有窗口用 window（如 window \"微信\"、window \"Prism\"、window \"Word\"），不用去点任务栏图标；"
-    "打开前已开的应用可直接 window 切过去，不要再启动新的。"
-    "\n【网页快通道 web】网页填表/点按钮/读表格优先用 DOM 快通道（比截图点表格快且准）："
-    "web open \"https://...\"（返回页面 VOM，里面每个可操作项带 @eN 编号）；"
-    "然后 web fill @eN \"内容\"、web click @eN、web select @eN \"值\"、web sync（页面变化后刷新）、"
-    "web read（读当前输入框/页面字段）、web extract table/list（读表格/列表）、web close（结束网页任务）。"
-    "@eN 以刚返回的 VOM 为准，页面变了先 web sync；若提示 no_browser_connected/daemon 失败，"
-    "退回 open 网址 + 截图/Elements/键盘操作；密码框不要填；提交/删除/付款前先问用户。"
-    "\n【命令行/代码快通道 shell】能确定性完成的小任务优先写一行 shell <命令>（Windows cmd 语法，工作目录=桌面，隐藏运行，40 秒超时，"
-    "stdout/stderr 截断后作为 Feedback 返回，同一任务最多 8 条）："
-    "新建/改写文档用系统 python（已装 python-docx、openpyxl、python-pptx），例如 "
-    "shell python -c \"import docx; d=docx.Document(); d.add_paragraph('正文'); d.save('新文档.docx')\"；"
-    "列文件/读文本用 shell dir 或 shell python -c \"...\"；适合新建 Word/Excel/PPT、改字体格式、读/改本地文本、算数——比截图点 ribbon 快得多；"
-    "禁止删除/清空/移动/重命名/格式化/改系统设置/注册表/任务管理/下载器（会被拒绝并返回 shell refused），不要碰已存在的重要文件（优先另存新文件名）；"
-    "执行后看 Feedback 里的 exit 码和输出，失败就换写法或改回 GUI 操作。"
-    "\n【坐标】click / inspect 坐标一律用 0–1000 网格（当前屏幕比例×1000），不是 1280×720 截图像素；"
-    "图标位置会随屏幕分辨率、缩放比例、任务栏排布变化，先看当前屏幕按图标外观实时确认位置再点，不要凭记忆里的旧坐标硬点；"
-    "拿不准就 inspect 放大任务栏/托盘/文字附近一小块（宽 ≤160 格）。"
-    "\n【放大图网格】inspect 的放大图自带 0–1000 网格刻度：顶部红色数字是网格 x，左侧蓝色数字是网格 y，细线对齐刻度；"
-    "直接读出目标中心落在哪两个刻度之间，估出 x,y 再 click（不要凭整屏目测猜，也不要按放大图比例自己换算）。"
-    "click 后直接看下一轮新画面/Elements 验证（不用写长 wait）：屏幕没变化/没切出目标，说明点偏了——"
-    "重新看 Elements 或用 inspect 读刻度再点，绝对不要重复同一个坐标。"
-    "\n【UIA 元素（v12：优先按编号操作）】每轮提示词的 Elements 列表 = 打开的弹层菜单（排最前，标 (in open menu)/(in open popover)）"
-    "+ 前台窗口 + 任务栏/托盘的控件（名字精确；#N 是编号；@x,y 是 0–1000 网格中心）："
-    "要操作列表里的控件，直接写元素命令，不要抄 @x,y：press #N（点按钮/选项卡/菜单项/链接）、click #N（同 press）、"
-    "type #N \"文本\"（聚焦并输入）、focus #N；执行时系统实时回读控件并点它当前的中心，"
-    "若控件没了/变了会返回 stale_target——下一轮看新的 Elements 重新选，不要重试旧坐标。"
-    "role 为 text 的行只是可见文字，不要 press/click；"
-    "有弹层时优先点弹层里标 (in open menu)/(in open popover) 的项（它叠在背后同名控件上面）。"
-    "Elements 里找不到、或自绘/无名图标，再用 click x y 或 inspect 放大读刻度；列表是当前轮快照，动作后界面变了以下一轮为准。"
-    "\n【长文本直接 type】要输入一整段较长的文字（文章、通知、正文等，>20 字）时，直接写一行 type \"全文\" 即可："
-    "Windows 下超过 20 字的 type 会自动走剪贴板粘贴（Ctrl+V，比逐字打字快几十倍，原剪贴板会恢复），"
-    "不用拆成很多行、不用分段 type；短词（如搜索词）照常 type。"
-    "\n【剪贴板输数据】要把数据表批量输进任意应用（Prism/Excel）：先用一行 clipboard \"文件名\" "
-    "（优先在桌面/文档/下载里找该 csv/tsv/txt，CSV 自动转制表符）把本地文件放进剪贴板，"
-    "再 click 目标表格第一格 → wait 300 → press ctrl+v → wait 500 → 看截图核对；"
-    "禁止用 type 逐格输入长数据（容易错位）；文件名用正斜杠或只写文件名，xlsx 先另存为 CSV。"
-    "\n【Win 搜索/地址栏】用 Win 搜索打开应用时：press win 后先 wait 400，再 type 应用名，wait 500，"
-    "再 press return，wait 800，随后系统会自动等画面变化；不要连着重发，不要反复 Alt+Tab 试图切窗口。"
-    "如果记忆里给了网址：用 Ctrl+L 聚焦地址栏，输入完整网址回车打开，再在页面上操作。"
+    "\n\n【极速执行铁律】直接写动作命令行，不要写 say \"正在…\" 播报（悬浮窗会自动显示真实动作）；任务做完写一行 done \"简短结果\"。"
+    "\n【一步任务一轮收尾】用户只说「打开某应用/盘符/此电脑/网址」时：只写 open \"目标\" → settle 1200 → done \"已打开目标\"，不要加任何多余点击/最大化/切窗口。"
+    "\n【多步任务像宏打包】已知连续步骤（如打开应用→等就绪→输入→回车）在同一轮一次性发出（≤12 行），用 settle 1200 等画面稳定、用 waitfor \"文字\" 2000 等目标出现，不要点一步停一轮。"
+    "任一步失败系统会自动跳过本批后续步骤，安全。"
+    "\n【选路优先级】① open \"网址或应用名\"（开网页/应用/文件夹/此电脑首选，绝不点任务栏图标、不用 Win+E）＞ ② Elements 编号命令 press #N / type #N \"文本\"（弹层菜单项优先，role=text 不点）＞ ③ 键盘快捷键（ctrl+l 地址栏、alt+tab）＞ ④ click x y（0-1000 网格，最后兜底，拿不准先 inspect 小块）。"
+    "\n【搜索规则】点名网站内搜索（如「在B站搜X」「百度搜X」）直接 open \"https://search.bilibili.com/all?keyword=X\" 或 \"https://www.baidu.com/s?wd=X\"；"
+    "只说「搜索X」且前台已是浏览器才 ctrl+l → type \"X\" → press return。已输入过的词绝不重复输入（系统也会拦截重复 type）。"
+    "\n【长文本与表格】超过20字的文本直接一行 type \"全文\"（自动剪贴板粘贴）；批量表格用 clipboard \"文件.csv\" 后 click 首格 → press ctrl+v。"
+    "\n【代码快通道】新建/生成 Word、Excel、PPT 或读写本地文件优先用 shell 写 python 脚本另存新文件（禁止删除/修改已有重要文件），比逐格点 GUI 快且准。"
+    "\n【窗口铁律】只有用户本次明确说「最大化/全屏」才执行 maximize/fullscreen；窗口大小默认保持不动。关窗用 close \"窗口名\"。"
 )
-
 
 _MEMORY_CMDS = ("记住规则", "底层记忆", "记到记忆", "记入记忆", "记到备忘录", "以后记住")
 
@@ -3016,14 +3050,19 @@ _COMPLEX_TASK_RE = re.compile(
 
 
 def is_complex_task(text: str) -> bool:
-    """Heuristic for v18 A2 adaptive thinking: multi-step / file / form tasks
-    keep medium thinking; simple open/click/type/scroll requests use off."""
+    """Adaptive thinking: only genuinely multi-step reasoning (forms, data, comparisons,
+    complex save/edit chains) warrants thinking on. Simple open/click/type/search NEVER does."""
     s = " ".join(str(text or "").split())
     if not s:
         return False
-    if len(s) >= 34:
-        return True
-    return bool(_COMPLEX_TASK_RE.search(s))
+    heavy = re.compile(
+        r"(填表|报名|注册|比较|对比|整理|汇总|分析|查.{0,10}(?:资料|邮件|消息)|资料夹|"
+        r"表格|Excel|Word|PPT|邮件|上传|下载|安装|批量|重命名|设置.*然后|"
+        r"先.{0,10}(?:打开|输入|点击|找).{0,14}然后.{0,14}(?:输入|填|改|保存|另存|对比|查找)|"
+        r"总结|规划|生成|创建|写一|帮我完成|计算)",
+        re.I,
+    )
+    return bool(heavy.search(s))
 
 
 def pick_effort(text: str, goal: str = "") -> str:
@@ -3031,17 +3070,22 @@ def pick_effort(text: str, goal: str = "") -> str:
     if not cfg.get("thinking"):
         return "off"
     basis = goal or text
-    m = re.search(r"(?:用户(?:补充或更新|纠正)|更新)[：:]\s*(.+)$", basis)
+    # Strip context wrappers so history text never triggers heavy thinking
+    if "【用户指令】" in basis:
+        basis = basis.rsplit("【用户指令】", 1)[-1]
+    basis = re.split(r"【(?:自然回应|极速打包)", basis)[0]
+    m = re.findall(r"(?:用户的新指令[^：:\n]*|更新|用户(?:补充或更新|纠正))[：:]\s*([^\n]+)", basis)
     if m:
-        basis = m.group(1)
-    return "medium" if is_complex_task(basis) else "off"
+        basis = m[-1]
+    return "low" if is_complex_task(basis) else "off"
 
 
 def live_env(materials_ok: bool = False, effort: str | None = None) -> dict:
     env = os.environ.copy()
     ensure_direct_env(env)
     cfg = load_task_model()
-    proto = cfg["protocol"]
+    proto_raw = cfg["protocol"]
+    proto = "openai-compatible" if proto_raw == "doubao-ark" else proto_raw
     model = cfg["model"].strip()
     base = cfg["base_url"].strip()
     key = cfg["api_key"].strip()
@@ -3055,19 +3099,30 @@ def live_env(materials_ok: bool = False, effort: str | None = None) -> dict:
         env[_TASK_KEY_ENV.get(proto, "OPENAI_COMPATIBLE_API_KEY")] = key
     # 思考开关：总关 = 全部关；总开 = DeepSeek 自适应（简单 off / 复杂 medium），
     # 其他 OpenAI 兼容协议保留模型默认档位；volc-asr 等没有思考参数。
-    if proto != "deepseek":
-        want_thinking = bool(cfg.get("thinking")) and effort != "off"
+    if "doubao" in model.lower() or "seed" in model.lower() or proto_raw == "doubao-ark":
+        want_thk = bool(cfg.get("thinking")) and effort not in ("off", None)
+        # Effort passed from launch() is explicit for THIS run; if caller left it None,
+        # still respect explicit thinking toggle but never run heavy reasoning by default.
+        if effort is None and not want_thk:
+            want_thk = False
+        env["FREEFALL_ARK_THINKING"] = "1" if want_thk else "0"
+        if want_thk:
+            env["FREEFALL_ARK_EFFORT"] = "low"
+        else:
+            env.pop("FREEFALL_ARK_EFFORT", None)
+    elif proto != "deepseek":
+        want_thinking = bool(cfg.get("thinking")) and effort not in ("off", None)
         if not want_thinking:
             env["FREEFALL_REASONING_EFFORT"] = "none"
-        elif effort == "medium":
-            env.pop("FREEFALL_REASONING_EFFORT", None)
-    # DeepSeek 思考档（patch 的 providers/deepseek.py 读 FREEFALL_DEEPSEEK_EFFORT）：
-    # v18 A2 adaptive: if the task is simple -> off; complex -> medium; explicit effort wins.
-    if proto == "deepseek":
-        if effort in ("off", "medium"):
-            env["FREEFALL_DEEPSEEK_EFFORT"] = effort
         else:
-            env["FREEFALL_DEEPSEEK_EFFORT"] = "medium" if cfg.get("thinking") else "off"
+            env["FREEFALL_REASONING_EFFORT"] = "low"
+    # DeepSeek 思考档（patch 的 providers/deepseek.py 读 FREEFALL_DEEPSEEK_EFFORT）：
+    # 极速模式：简单任务一律 thinking disabled（off）；复杂任务也只给 low，绝不默认 medium。
+    if proto == "deepseek":
+        if effort in ("off", "low", "medium"):
+            env["FREEFALL_DEEPSEEK_EFFORT"] = "low" if effort == "medium" else effort
+        else:
+            env["FREEFALL_DEEPSEEK_EFFORT"] = "off"
     # Isolated data folder: the live CLI gets its own tasks.sqlite, so runs
     # never see each other's queued tasks or pollute the brain's task list.
     env["FREEFALL_DATA_DIR"] = str(RUNS_DIR / "data")
@@ -3090,8 +3145,12 @@ def reset_live_store() -> None:
 def live_command(text: str) -> list[str]:
     launcher = pathlib.Path(_SCRIPT_DIR) / "freefall_patched.py"
     entry = [str(launcher)] if launcher.exists() else ["-m", "freefall.cli"]
+    tc = load_task_model()
+    proto = "openai-compatible" if tc.get("protocol") == "doubao-ark" else tc.get("protocol", "deepseek")
+    spec = f"{proto}:{tc.get('model', '').strip() or ('deepseek-flash' if proto == 'deepseek' else '')}"
     return [
         str(FREEFALL_PYTHON), "-I", "-B", "-X", "utf8", *entry, "run",
+        "--provider", spec,
         "--live", "--yes-live", "--no-confirm", "--text", text, "--max-turns", "10",
         "--runs-dir", str(RUNS_DIR / "runs"),
     ]
@@ -3266,6 +3325,10 @@ def humanize_cmd(cmd: str) -> str:
         return "拖动"
     if verb == "wait":
         return "等画面稳定"
+    if verb == "settle":
+        return "等界面响应稳定"
+    if verb == "waitfor":
+        return ("等「" + _unquote(rest.split('"')[1] if '"' in rest else rest[:8]) + "」出现")[:24]
     if verb == "inspect":
         return "细看屏幕局部"
     if verb == "hold":
@@ -3775,7 +3838,8 @@ class VoiceDaemon:
             except Exception:
                 think_on = False
             eff = getattr(self, "_task_effort", None) or ("medium" if think_on else "off")
-            kw["phase_label"] = "深度思考中…" if (think_on and eff == "medium") else "等待响应…"
+            _is_doubao = (load_task_model().get("protocol") == "doubao-ark") or ("doubao" in str(load_task_model().get("model", "")).lower())
+            kw["phase_label"] = "深度思考中…" if ((think_on and eff == "medium") or (_is_doubao and think_on and eff != "off")) else "等待响应…"
         elif "phase_label" in self.snap:
             self.snap.pop("phase_label", None)
         if self._closed_latched and not self._task_active():
@@ -4671,6 +4735,16 @@ class VoiceDaemon:
             self.cancel_task()
         elif action == "spk_enroll":
             self.start_speaker_enroll()
+        elif action == "tray_settings":
+            if self.capsule is not None:
+                self.capsule.open_settings_ext()
+        elif action == "tray_wake":
+            if self.capsule is not None:
+                self.capsule.close_settings_now()
+            self.start_handsfree()
+        elif action == "tray_quit_request":
+            # Fallback entry point (if invoked via UI queue): post quit message to main loop thread
+            pass
 
     ENROLL_DURATION_S = 15.0
 
@@ -5762,8 +5836,9 @@ def selftest() -> int:
                   'say: "已经把 Edge 打开了"\n')
     assert spoken_summary(sample_out) == "已经把 Edge 打开了", spoken_summary(sample_out)
     assert spoken_summary('say: "正在定位收藏夹"\n') == ""
-    # v13: natural acknowledgement say line is shown in the HUD, not read out as summary
-    assert "自然回应" in LIVE_PROGRESS_HINT and "好的，这就" in LIVE_PROGRESS_HINT
+    # v21: compact macro batching, no intermediate say narration, local settle/waitfor
+    assert load_dialog_mode() in ("ptt", "handsfree")
+    assert "极速执行铁律" in LIVE_PROGRESS_HINT and "settle" in LIVE_PROGRESS_HINT and "waitfor" in LIVE_PROGRESS_HINT
     assert spoken_summary('say: "好的，这就把 Word 正文改成宋体"\n') == ""
     assert spoken_summary('say: "好的，这就改字体"\nsay: "字体已经改成宋体了"\n') == "字体已经改成宋体了"
 
@@ -5772,13 +5847,10 @@ def selftest() -> int:
     assert parse_voice_terms("Visual Studio Code\n谷歌") == ["Visual Studio Code", "谷歌"]
     assert parse_voice_terms("Node.js、3.5 毫米。下一句") == ["Node.js", "3.5 毫米", "下一句"]
     # UIA element list hint present (v9; v12: element-id commands + shorter waits)
-    assert "UIA 元素" in LIVE_PROGRESS_HINT and "Elements" in LIVE_PROGRESS_HINT
-    assert "press #N" in LIVE_PROGRESS_HINT and "stale_target" in LIVE_PROGRESS_HINT
+    assert "Elements" in LIVE_PROGRESS_HINT and "press #N" in LIVE_PROGRESS_HINT
     assert "wait 2000" not in LIVE_PROGRESS_HINT
-    assert "剪贴板输数据" in LIVE_PROGRESS_HINT and "clipboard" in LIVE_PROGRESS_HINT
-    assert "长文本直接 type" in LIVE_PROGRESS_HINT and "剪贴板粘贴" in LIVE_PROGRESS_HINT
-    assert "效率原则" in LIVE_PROGRESS_HINT and "网页快通道" in LIVE_PROGRESS_HINT
-    assert "命令行/代码快通道 shell" in LIVE_PROGRESS_HINT and "shell refused" in LIVE_PROGRESS_HINT
+    assert "clipboard" in LIVE_PROGRESS_HINT and "剪贴板粘贴" in LIVE_PROGRESS_HINT
+    assert "shell" in LIVE_PROGRESS_HINT and "Ctrl+L" not in LIVE_PROGRESS_HINT
     # v12: local instant phrases (no model): one-step only, multi-step goes to the model
     assert detect_instant("向下滚动") == ("scroll", -3)
     assert detect_instant("请帮我刷新页面") == ("browser", "ctrl+r")
@@ -5839,9 +5911,20 @@ def main() -> int:
             speak(summary)
         return 0
 
-    if acquire_mutex() is None:
-        log("another voice trigger is already running")
-        return 1
+    # Single-instance mutex. If an instance is ALREADY running in the background and the user
+    # double-clicked the desktop shortcut, signal the existing instance via named event to pop
+    # up its settings / start listening, then exit cleanly (no duplicate background process).
+    mhandle = acquire_mutex()
+    if mhandle is None:
+        log("another voice trigger is already running -> signaling existing instance via named event")
+        try:
+            ev_h = kernel32.OpenEventW(0x0002, False, WAKE_EVENT_NAME)  # EVENT_MODIFY_STATE
+            if ev_h:
+                kernel32.SetEvent(ev_h)
+                kernel32.CloseHandle(ev_h)
+        except Exception:
+            pass
+        return 0
     ensure_direct_env(os.environ)
     housekeeping()
 
@@ -5862,6 +5945,85 @@ def main() -> int:
     daemon.capsule.load_task_model = load_task_model
     daemon.capsule.save_task_model = save_task_model
     daemon.capsule.spk_state = daemon.speaker_lock_state
+
+    # System tray + desktop shortcut + optional startup-at-login
+    script_abs = os.path.abspath(__file__)
+    tray = None
+    shutdown_flag = threading.Event()
+    main_tid = kernel32.GetCurrentThreadId()
+
+    def apply_auto_start(on: bool) -> tuple[bool, str]:
+        if _tray_app is None:
+            return False, "托盘模块未加载"
+        ok_s, err_s = _tray_app.set_startup(on, script_abs)
+        if ok_s:
+            _tray_app.sync_startup_shortcut(on, script_abs)
+        log(f"auto-start {'enabled' if on else 'disabled'} -> ok={ok_s} {err_s}")
+        return ok_s, err_s
+
+    daemon.capsule.auto_start_state = (lambda: _tray_app.startup_enabled()) if _tray_app else (lambda: False)
+    daemon.capsule.set_auto_start = apply_auto_start
+
+    def on_tray_command(cmd: str) -> None:
+        log(f"tray command: {cmd}")
+        if cmd == "settings":
+            daemon.events.put(("ui_action", "tray_settings"))
+        elif cmd == "wake":
+            daemon.events.put(("ui_action", "tray_wake"))
+        elif cmd == "toggle_startup":
+            cur = _tray_app.startup_enabled() if _tray_app else False
+            apply_auto_start(not cur)
+            daemon.ui(reply=f"开机自启动已{'开启' if not cur else '关闭'}")
+        elif cmd == "quit":
+            # Post to main loop thread; also start a 4s fail-safe timer in case message pump stalls
+            def _quit_watchdog():
+                if shutdown_flag.wait(4.0):
+                    return
+                # shutdown_flag still false after 4s -> main thread stuck; force clean exit now
+                log("tray quit watchdog timeout -> forcing immediate exit")
+                try:
+                    release_inputs()
+                except Exception:
+                    pass
+                os._exit(0)
+            threading.Thread(target=_quit_watchdog, daemon=True).start()
+            user32.PostThreadMessageW(main_tid, WM_TRAY_QUIT_MSG, 0, 0)
+
+    if _tray_app is not None:
+        try:
+            tray = _tray_app.TrayApp(on_tray_command, icon_hint="Ydive 语音助手 · 在后台运行（右键菜单可彻底退出）")
+            if tray.start():
+                daemon.tray = tray
+                log("system tray icon added (left-click settings, right-click menu)")
+            else:
+                log("tray start timed out")
+        except Exception as exc:
+            log(f"tray start failed: {type(exc).__name__}: {exc}")
+
+    # Ensure desktop shortcut exists so user can launch it like a desktop app
+    if _tray_app is not None:
+        try:
+            ok_d, info_d = _tray_app.ensure_desktop_shortcut(script_abs)
+            log(f"desktop shortcut ensured: ok={ok_d} {info_d}")
+        except Exception as exc:
+            log(f"desktop shortcut error: {exc}")
+
+    # Named event for "user double-clicked desktop shortcut while already running"
+    try:
+        wake_ev = kernel32.CreateEventW(None, False, False, WAKE_EVENT_NAME)  # auto-reset, initial False
+        def _watch_wake_event():
+            while not shutdown_flag.is_set():
+                try:
+                    r = kernel32.WaitForSingleObject(wake_ev, 400)
+                    if r == 0 and not shutdown_flag.is_set():
+                        log("desktop shortcut double-click detected on running instance -> opening settings")
+                        daemon.events.put(("ui_action", "tray_settings"))
+                except Exception:
+                    time.sleep(0.5)
+        threading.Thread(target=_watch_wake_event, daemon=True).start()
+    except Exception as exc:
+        log(f"wake event init failed: {exc}")
+
     # Pre-open the capture device so the first press also starts in ~0.1 s
     # (it does not capture until waveInStart).
     engine = Recorder()
@@ -5877,19 +6039,70 @@ def main() -> int:
     )
     log(f"voice trigger ready: double-click {HOTKEY_NAME} to wake & listen hands-free; single click pauses a running task or listening (click again to resume); double-click again cancels & closes (mode={mode})")
 
-    # Resilient Win32 message pump:
-    # - WM_QUIT (wParam == 0 or msg.message == WM_QUIT) must NEVER silently terminate the daemon;
-    #   stray system broadcasts or hook timeouts can deliver WM_QUIT to a window-less pump.
-    # - GetMessageW == -1 (error) logs once and continues instead of breaking out.
-    # - A 200ms timer keeps the pump pumping and lets low-level hooks run reliably.
     WM_QUIT_MSG = 0x0012
     WM_TIMER_MSG = 0x0113
     user32.SetTimer(None, 0xC0FFEE, 200, None)  # per-thread timer so GetMessage always has work
     msg = wt.MSG()
     quit_count = 0
     err_count = 0
+
+    def full_quit() -> None:
+        """User explicitly chose '彻底退出' from the tray menu: clean up everything
+        (release inputs, stop recording/tasks, remove tray icon, unhook, close handles)
+        and EXIT the process for real — no background residue, no swallowed WM_QUIT."""
+        nonlocal daemon
+        log("FULL QUIT requested by user via tray menu -> terminating daemon completely")
+        shutdown_flag.set()
+        try:
+            release_inputs()
+        except Exception:
+            pass
+        try:
+            daemon.stop_current("tray quit")
+        except Exception:
+            pass
+        try:
+            if daemon.rec is not None:
+                daemon.rec.stop()
+                daemon.rec = None
+        except Exception:
+            pass
+        try:
+            daemon.abort_stream()
+        except Exception:
+            pass
+        try:
+            if daemon.engine is not None:
+                daemon.engine.stop()
+                daemon.engine.close()
+        except Exception:
+            pass
+        try:
+            if daemon.capsule is not None:
+                daemon.capsule.render(None)
+                daemon.capsule.close_settings_now()
+        except Exception:
+            pass
+        try:
+            user32.UnhookWindowsHookEx(hook)
+            user32.UnhookWindowsHookEx(mhook)
+        except Exception:
+            pass
+        try:
+            if tray is not None:
+                tray.stop()
+        except Exception:
+            pass
+        log("full quit cleanup done -> os._exit(0)")
+        # Use os._exit(0) so non-daemon threads (mic / tkinter / shell COM) cannot keep
+        # the process alive after user explicitly asked to close everything.
+        os._exit(0)
+
+    WM_TRAY_QUIT_MSG_LOCAL = WM_TRAY_QUIT_MSG
     while True:
         rc = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+        if shutdown_flag.is_set() or msg.message == WM_TRAY_QUIT_MSG_LOCAL:
+            full_quit()
         if rc == -1:
             err_count += 1
             if err_count <= 5 or err_count % 50 == 0:
@@ -5900,7 +6113,6 @@ def main() -> int:
             quit_count += 1
             if quit_count <= 5 or quit_count % 10 == 0:
                 log(f'message pump swallowed WM_QUIT #{quit_count} (stray quit ignored; process stays alive)')
-            # Re-arm timer in case queue was reset
             user32.SetTimer(None, 0xC0FFEE, 200, None)
             continue
         user32.TranslateMessage(ctypes.byref(msg))

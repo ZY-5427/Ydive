@@ -67,7 +67,11 @@ class OpenAICompatibleProvider:
         self._key = api_key
         self.base_url = base_url
         self.timing = StreamTiming()
-        self.coordinate_space = model_space(model)
+        if "doubao" in model.lower() or "seed" in model.lower():
+            from ..commands import NORM1000
+            self.coordinate_space = NORM1000
+        else:
+            self.coordinate_space = model_space(model)
 
     def headers(self) -> dict[str, str]:
         h = {"content-type": "application/json"}
@@ -77,6 +81,22 @@ class OpenAICompatibleProvider:
 
     def payload(self, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
         p = build_payload(self.model, messages, images, max_tokens)
+        import os
+        ml = self.model.lower()
+        is_doubao = "doubao" in ml or "seed" in ml
+        if is_doubao:
+            # Volcengine Ark Doubao Seed 2.x uses thinking: {type: enabled/disabled};
+            # toggle driven by FREEFALL_ARK_THINKING (1=enabled, 0=disabled).
+            thk = os.environ.get("FREEFALL_ARK_THINKING", "1").strip().lower()
+            if thk in ("0", "off", "no", "false", "disabled"):
+                p["thinking"] = {"type": "disabled"}
+            else:
+                p["thinking"] = {"type": "enabled"}
+                eff = os.environ.get("FREEFALL_ARK_EFFORT", "").strip().lower()
+                if eff in ("low", "medium", "high"):
+                    p["reasoning_effort"] = eff
+            p["temperature"] = 0.1
+            return p
         if self.think_off:
             p.update(OLLAMA_THINK_OFF)
         elif self.reasoning_effort:
@@ -93,6 +113,11 @@ class OpenAICompatibleProvider:
     ) -> AsyncIterator[str]:
         if not self.base_url:
             raise ProviderError(f"no base URL for {self.vendor}")
+        from ..brain.dsml import DSMLFilter, tool_call_to_line
+
+        dsml_filter = DSMLFilter()
+        tc_buf: dict[int, dict] = {}
+        emitted_tc: set[int] = set()
         self.timing = StreamTiming()
         async for ev in sse_json(
             f"{self.base_url}/chat/completions",
@@ -107,16 +132,35 @@ class OpenAICompatibleProvider:
                 msg = err.get("message", "") if isinstance(err, dict) else str(err)
                 raise ProviderError(f"{self.vendor} error: {redact_provider_text(msg)[:200]}")
             for choice in ev.get("choices") or []:
-                text = (choice.get("delta") or {}).get("content")
+                delta = choice.get("delta") or {}
+                text = delta.get("content")
                 if text:
                     self.timing.mark_token()
-                    yield text
+                    yield dsml_filter.feed(text)
+                # Some gateways/models emit OpenAI-style tool_calls instead of content.
+                # Buffer per tool index and emit plain command lines as soon as complete.
+                for tc in (delta.get("tool_calls") or []):
+                    idx = int(tc.get("index") or 0)
+                    slot = tc_buf.setdefault(idx, {"name": "", "args": ""})
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        slot["name"] = fn["name"]
+                    if fn.get("arguments"):
+                        slot["args"] += fn["arguments"]
                 if choice.get("finish_reason") == "length":
                     self.timing.truncated = True
             usage = ev.get("usage")
             if usage:
                 self.timing.input_tokens = usage.get("prompt_tokens")
                 self.timing.output_tokens = usage.get("completion_tokens")
+        tail = dsml_filter.flush()
+        if tail:
+            yield tail
+        for idx in sorted(tc_buf):
+            if idx not in emitted_tc and tc_buf[idx]["name"]:
+                line = tool_call_to_line(tc_buf[idx]["name"], tc_buf[idx]["args"])
+                if line:
+                    yield line + "\n"
         self.timing.mark_done()
 
 

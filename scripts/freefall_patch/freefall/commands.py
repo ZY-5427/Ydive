@@ -74,6 +74,8 @@ VERBS = {
     "web",
     "shell",
     "materials",
+    "settle",
+    "waitfor",
 } | INK_VERBS
 VERB_ALIASES = {
     "doubleclick": "double",
@@ -117,7 +119,7 @@ COORD_VERBS = POINTER | {"point_at", "circle", "arrow", "highlight", "copy"}
 # refused in code (brain and client), so a verb added later is refused until
 # it is listed here.
 GUIDE_VERBS = {"say", "done", "note", "task", "wait", "inspect"} | SHOW_VERBS
-STRING_VERBS = {"type", "say", "done", "note", "point", "open", "close", "maximize", "restore", "clipboard", "window", "shell", "materials"}
+STRING_VERBS = {"type", "say", "done", "note", "point", "open", "close", "maximize", "restore", "clipboard", "window", "shell", "materials", "waitfor"}
 WEB_ACTIONS = {"open", "sync", "click", "fill", "select", "read", "extract", "close"}
 MAX_WAIT_MS = 10_000
 MAX_SHELL_CHARS = 2000  # local patch (v15): one guarded shell/code command line
@@ -238,6 +240,8 @@ _SMART = str.maketrans({"“": '"', "”": '"', "„": '"', "‘": "'", "’": "
 
 def _unquote(text: str) -> str:
     s = text.strip()
+    if len(s) >= 5 and s[0] == '"' and s[-1] == '"' and re.match(r'^"([a-zA-Z]:\\|.*:\\)"$', s):
+        return s[1:-1]  # keep literal trailing backslash: "C:\" -> C:\
     if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'":
         s = s[1:-1]
         out, i = [], 0
@@ -258,6 +262,9 @@ def _unterminated_quote(text: str) -> bool:
     """True when `text` opens a quote that never closes (a cut-off line)."""
     s = text.strip()
     if not s or s[0] not in "\"'":
+        return False
+    # Windows drive root "C:\" -> the trailing \" is a path backslash + closing quote
+    if len(s) >= 5 and s[-2:] == '\\"' and re.match(r'^"([a-zA-Z]:\\|.*:\\)"$', s):
         return False
     i = 1
     while i < len(s):
@@ -490,6 +497,25 @@ def parse_line(
         if verb == "materials":
             if not (text.strip() and len(text) <= 200 and "\n" not in text and "\r" not in text):
                 return bad('materials needs a file name, e.g. materials "报名信息" (optional page: materials "名" 2)')
+        if verb == "waitfor":
+            # Accept: waitfor "文字" [timeout_ms]
+            m_wf = re.match(r'^["\']?(.*?)["\']?\s+(\d{3,4})$', rest)
+            t_text = text
+            t_ms = 2500
+            if m_wf and not rest.endswith(m_wf.group(2)) is False:
+                pass
+            mm2 = re.match(r'^"((?:[^"\\]|\\.)*)"\s*(\d{3,5})?\s*$', rest) or re.match(r"^'([^']*)'\s*(\d{3,5})?\s*$", rest)
+            if mm2:
+                t_text = _unquote('"' + mm2.group(1).replace('"', '\\"') + '"')
+                if mm2.group(2):
+                    t_ms = int(mm2.group(2))
+            else:
+                t_text = _unquote(rest)
+            if not (200 <= t_ms <= 6000):
+                return bad("waitfor timeout must be 200-6000 ms")
+            if not (t_text.strip() and len(t_text) <= 80 and "\n" not in t_text and "\r" not in t_text):
+                return bad('waitfor needs a text label to wait for, e.g. waitfor "确定" 2000')
+            return Command("waitfor", {"text": t_text, "timeout_ms": t_ms}, f"waitfor {quote(t_text)} {t_ms}", index, source=raw)
         return Command(verb, {"text": text}, raw, index)
 
     tokens = [t for t in re.split(r"[\s,]+", rest) if t]
@@ -588,6 +614,17 @@ def parse_line(
         if not 0 <= v[0] <= MAX_WAIT_MS:
             return bad(f"wait must be 0-{MAX_WAIT_MS} ms")
         return Command("wait", {"ms": v[0]}, raw, index)
+
+    if verb == "settle":
+        ms = 1500
+        if tokens:
+            v = _nums(tokens[:1], 1)
+            if v is None:
+                return bad("settle takes optional timeout MS, e.g. settle 1200")
+            ms = v[0]
+        if not 200 <= ms <= 6000:
+            return bad("settle timeout must be 200-6000 ms")
+        return Command("settle", {"ms": ms}, f"settle {ms}", index, source=raw)
 
     if verb == "task":
         sub, _, tail = rest.partition(" ")

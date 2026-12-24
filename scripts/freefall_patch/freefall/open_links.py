@@ -37,6 +37,9 @@ def instant_link(name: str) -> str | None:
 def link_error(name: str) -> str | None:
     """Plain app and folder names are resolved by the client as before."""
     name = name.strip()
+    # Windows drive paths like C:\ or C:/ or C: are local folders, not URL schemes.
+    if re.match(r"^[a-zA-Z]:($|[\\/])", name):
+        return None
     if not SCHEME.match(name):
         return None
     if name.partition(":")[0].lower() not in {"http", "https", "mailto"}:

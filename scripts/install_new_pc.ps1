@@ -1,4 +1,5 @@
-﻿# Freefall 语音控制配置包 · 新电脑安装脚本（Windows x64）
+﻿param([switch]$NoAutoStart)
+# Freefall 语音控制配置包 · 新电脑安装脚本（Windows x64）
 # 用法：右键“以管理员身份运行”PowerShell -> cd 到解压目录 -> powershell -ExecutionPolicy Bypass -File scripts\install_new_pc.ps1
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
@@ -7,7 +8,7 @@ $VoiceDir = Join-Path $env:USERPROFILE ".zcode\tools\freefall-voice"
 $McpDir   = Join-Path $env:USERPROFILE ".zcode\tools\freefall-mcp"
 $CfgDir   = Join-Path $env:USERPROFILE ".config\freefall"
 New-Item -ItemType Directory -Force -Path $VoiceDir, $McpDir, $CfgDir | Out-Null
-foreach ($f in @("freefall_voice.py", "speaker_lock.py", "freefall_patched.py", "volc_asr.py")) {
+foreach ($f in @("freefall_voice.py", "speaker_lock.py", "tray_app.py", "freefall_patched.py", "volc_asr.py", "ydive.ico")) {
     Copy-Item (Join-Path $ScriptsSrc $f) $VoiceDir -Force
 }
 $patchSrc = Join-Path $ScriptsSrc "freefall_patch"
@@ -49,18 +50,39 @@ if (-not (Test-Path $py)) {
 $pyw = Join-Path (Split-Path -Parent $py) "pythonw.exe"
 if (-not (Test-Path $pyw)) { $pyw = $py }
 
-# 开机自启动快捷方式（启动文件夹）
-$startup = [Environment]::GetFolderPath("Startup")
-$lnkPath = Join-Path $startup "FreefallVoice.lnk"
+# 桌面快捷方式（Ydive 语音助手.lnk）：双击启动；已在后台运行时弹出设置面板
+$desktop = [Environment]::GetFolderPath("Desktop")
+$deskLnk = Join-Path $desktop "Ydive 语音助手.lnk"
 $ws = New-Object -ComObject WScript.Shell
-$lnk = $ws.CreateShortcut($lnkPath)
-$lnk.TargetPath = $pyw
-$lnk.Arguments = '"' + (Join-Path $VoiceDir "freefall_voice.py") + '"'
-$lnk.WorkingDirectory = $VoiceDir
-$lnk.WindowStyle = 7
-$lnk.Description = "Freefall 语音触发器：按住右Ctrl说话"
-$lnk.Save()
-Write-Host "已创建开机自启快捷方式: $lnkPath"
+$dlnk = $ws.CreateShortcut($deskLnk)
+$dlnk.TargetPath = $pyw
+$dlnk.Arguments = '"' + (Join-Path $VoiceDir "freefall_voice.py") + '"'
+$dlnk.WorkingDirectory = $VoiceDir
+$dlnk.WindowStyle = 7
+$dlnk.Description = "Ydive 语音助手（双击启动/唤出设置）"
+$icoFile = Join-Path $VoiceDir "ydive.ico"
+if (Test-Path $icoFile) { $dlnk.IconLocation = "$icoFile,0" }
+$dlnk.Save()
+Write-Host "已创建桌面快捷方式: $deskLnk"
+
+# 开机自启动：写 HKCU Run 注册表（默认开启；用户可在设置页或托盘右键菜单随时关闭）
+# 清理旧的启动文件夹快捷方式（移入回收站），统一由 Run 键管理，避免重复启动或关不掉
+$startupLnk = Join-Path ([Environment]::GetFolderPath("Startup")) "FreefallVoice.lnk"
+if (Test-Path $startupLnk) {
+    try {
+        Add-Type -AssemblyName Microsoft.VisualBasic
+        [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($startupLnk, 'OnlyErrorDialogs', 'SendToRecycleBin')
+    } catch {}
+}
+$runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+if (-not $NoAutoStart) {
+    $runCmd = '"' + $pyw + '" "' + (Join-Path $VoiceDir "freefall_voice.py") + '"'
+    Set-ItemProperty -Path $runKey -Name "YdiveVoice" -Value $runCmd -Type String
+    Write-Host "已开启开机自启动（注册表 Run: YdiveVoice）"
+} else {
+    Remove-ItemProperty -Path $runKey -Name "YdiveVoice" -ErrorAction SilentlyContinue
+    Write-Host "按参数 -NoAutoStart 未开启开机自启动"
+}
 
 # 检查 Freefall 是否已安装（没装则提示；MSI 在 installers\ 下）
 $ff = "C:\Program Files\Freefall\brain\python\python.exe"
@@ -73,8 +95,8 @@ if (-not (Test-Path $ff)) {
 $spkCheck = & $py -c "import sherpa_onnx" 2>$null
 if ($LASTEXITCODE -ne 0) {
     Write-Host "正在安装声纹锁依赖 sherpa-onnx（约 40MB）..." -ForegroundColor Yellow
-    & $py -m pip install sherpa-onnx==1.12.40 -i https://pypi.tuna.tsinghua.edu.cn/simple
-    if ($LASTEXITCODE -ne 0) { & $py -m pip install sherpa-onnx==1.12.40 }
+    & $py -m pip install sherpa-onnx==1.12.40 numpy -i https://pypi.tuna.tsinghua.edu.cn/simple
+    if ($LASTEXITCODE -ne 0) { & $py -m pip install sherpa-onnx==1.12.40 numpy }
 }
 
 # 离线自检
@@ -84,5 +106,5 @@ Write-Host ""
 Write-Host "== 还需手动完成（详见 README.md 第 4 步） =="
 Write-Host "1) DeepSeek Key -> $env:USERPROFILE\.zcode\tools\deepseek-search-mcp\config.json  (内容 {`"api_key`":`"sk-...`"})"
 Write-Host "2) 火山语音 API Key -> $volcKeyFile （单行粘贴）"
-Write-Host "3) 启动：双击启动文件夹里的 FreefallVoice.lnk，或: `"$pyw`" `"$VoiceDir\freefall_voice.py`""
+Write-Host "3) 启动：双击桌面「Ydive 语音助手.lnk」或已自动后台运行（开机自启默认开启）。默认长按右 Ctrl 说话。"
 Write-Host "4) 日志：$env:USERPROFILE\.freefall\voice-trigger.log （最后一行应为 voice trigger ready ...）"

@@ -374,7 +374,7 @@ class Brain:
     # on it having run, and a failed `open` would leave queued typing aimed
     # at the previous app. The server's brain stops or recovers on each line
     # in its own _dispatch.
-    stops_on_refused_line = True
+    stops_on_refused_line = False  # voice batch: a failed/refused line skips the rest of its batch, never kills the whole run
 
     def __init__(
         self,
@@ -473,6 +473,7 @@ class Brain:
         self.private_hints: list[str] = []
         self.timings: list[ActionTiming] = []
         self.extra_images: list[Frame] = []
+        self._exec_abort_batch: str | None = None  # same-turn failure barrier (like dsh-preset-cua plan-guard)
         self.interrupted = asyncio.Event()
         # A terminal confirmation is open, and when the last one opened and
         # closed (time.monotonic): see ANSWER_KEY and _answers_prompt.
@@ -1421,6 +1422,48 @@ class Brain:
                 assessment.cancel()
             return
         self._turn_verbs.add(cmd.verb)
+        # Hard guard: never maximize/fullscreen unless the USER's instruction itself
+        # explicitly asked for it (self.task also embeds bottom memory rules that mention
+        # maximize, so strip those and look only after 【用户指令】).
+        raw_t = str(getattr(self, "task", "") or "")
+        user_part = raw_t.rsplit("【用户指令】", 1)[-1] if "【用户指令】" in raw_t else raw_t
+        # Cut off appended progress hints before matching intent words
+        user_part = re.split(r"【(?:自然回应|防重复|效率原则)", user_part)[0]
+        # Last correction/update clause is the freshest intent
+        m_upd = re.findall(r"(?:用户(?:本次说|的补充|纠正)[：:]|用户的新指令[^：:\n]*[：:]|更新[：:]|纠正后的要求[：:])\s*([^\n]+)", user_part)
+        intent_text = m_upd[-1] if m_upd else user_part
+        wants_max = bool(re.search(r"最大化|铺满|放大窗口|maximize", intent_text, re.I)) and not re.search(
+            r"(?:不要|别|不用|禁止)[^，。；\n]{0,6}(?:最大化|铺满)", intent_text
+        )
+        wants_fs = bool(re.search(r"全屏|fullscreen|\bf11\b", intent_text, re.I)) and not re.search(
+            r"(?:退出|关闭|取消)[^，。；\n]{0,4}全屏|(?:不要|别|不用|禁止)[^，。；\n]{0,6}(?:全屏)", intent_text
+        )
+        is_win_up = False
+        if cmd.verb == "press" and sys.platform == "win32":
+            kl = [k.lower() for k in (cmd.args.get("keys") or ())]
+            is_win_up = kl in (["cmd", "up"], ["win", "up"])
+        if (
+            (cmd.verb == "maximize" and not wants_max)
+            or (cmd.verb == "fullscreen" and not wants_fs)
+            or (is_win_up and not wants_max)
+        ):
+            if assessment is not None:
+                assessment.cancel()
+            self._not_run(cmd)
+            await self.gate.finalize(cmd, Verdict("deny", "unrequested maximize/fullscreen blocked"))
+            timing.dispatched_t = self.clock.now()
+            timing.extra["verdict"] = "allow"
+            timing.extra["unrequested_resize"] = True
+            msg = (
+                "Skipped maximize/fullscreen (user did not ask for it). Continue with the remaining commands (e.g. `done`) normally. Do NOT retry maximize."
+                "Keep window size unchanged and continue with the original task; do NOT retry maximize/F11/win+up."
+            )
+            self.feedback.append(msg)
+            self.confirmed.append(f"{cmd.as_written} (blocked: unrequested maximize/fullscreen)")
+            self.print(f"  SKIPPED {cmd.raw}: user did not ask to maximize/fullscreen")
+            self._log("unrequested_maximize_blocked", line=cmd.as_written)
+            self._finish_timing(timing)
+            return
         # Windows 11 safety: `win+up` cycles Snap layouts instead of pure maximize.
         # Rewrite it into native ShowWindow(SW_MAXIMIZE) so windows never snap to half-screen.
         if cmd.verb == "press" and sys.platform == "win32":
@@ -1474,6 +1517,20 @@ class Brain:
                     self._finish_timing(timing)
                     return
                 self._last_f11_t = now_m
+        if cmd.verb == "settle":
+            if assessment is not None:
+                assessment.cancel()
+            self._last_mutating_cmd = None  # settle already observed screen reaction locally
+            await self._do_settle(int(cmd.args.get("ms") or 1500), timing)
+            return
+        if cmd.verb == "waitfor":
+            if assessment is not None:
+                assessment.cancel()
+            self._last_mutating_cmd = None
+            if cmd.args.get("timeout_ms"):
+                timing.extra["waitfor_timeout_ms"] = int(cmd.args["timeout_ms"])
+            await self._do_waitfor(str(cmd.args.get("text") or ""), timing)
+            return
         if self.refuses(cmd):
             self._refuse(cmd, timing, assessment)
             return
@@ -1774,6 +1831,40 @@ class Brain:
         if refocus_error:
             res = ExecResult(cmd, error=refocus_error)
         else:
+            if cmd.verb in ("type", "el_type") and sys.platform == "win32" and not self.cfg.dry_run:
+                t_txt = str(cmd.args.get("text") or "")
+                # Same text typed into the same target twice in short window -> skip (prevent "三体三体")
+                now_t = time.monotonic()
+                dedup_key = (cmd.args.get("element", {}).get("title", "") if isinstance(cmd.args.get("element"), dict) else "focused", t_txt)
+                last_tt = getattr(self, "_last_type_guard", {})
+                prev_hit = last_tt.get(dedup_key, 0.0)
+                if t_txt and now_t - prev_hit < 20.0 and not re.search(r"追加|接着输入|再加|继续输入", str(getattr(self, "task", ""))):
+                    self._not_run(cmd)
+                    msg = (
+                        f'Skipped duplicate type of {t_txt!r}: you ALREADY typed this exact text within the last 20s. '
+                        "Do NOT type it again; verify via FOREGROUND NOW / screenshot or proceed to next step."
+                    )
+                    self.feedback.append(msg)
+                    self.confirmed.append(f"{cmd.as_written} (skipped: duplicate type)")
+                    self.print(f"  SKIPPED {cmd.raw}: already typed same text recently")
+                    self._finish_timing(timing)
+                    return
+                last_tt[dedup_key] = now_t
+                self._last_type_guard = last_tt
+                # Select all existing text in the focused input before typing so re-typing replaces
+                # instead of appending ("三体" -> "三体三体").
+                from ..act.events import plan_events as _plan_ev
+                from ..act.mapping import Mapping as _Map
+                from copy import deepcopy as _dc
+                if cmd.verb == "el_type":
+                    try:
+                        sel_all = _plan_ev(Command("press", {"keys": ["ctrl", "a"]}, "press ctrl+a", 0), _Map.for_frame(frame), _dc(self.executor.held))
+                        res_ev = ExecResult(cmd)
+                        res_ev.events = sel_all
+                        await self.executor._post_events(res_ev)
+                        await asyncio.sleep(0.05)
+                    except Exception:
+                        pass
             res = await self.executor.execute(
                 replace(cmd, args={**cmd.args, "ax_only": True}) if verdict.fast else cmd, frame
             )
@@ -2206,12 +2297,140 @@ class Brain:
                     + "; ".join(inside[:12])
                 )
 
+    async def _do_settle(self, timeout_ms: int, timing: ActionTiming) -> None:
+        """Cerebellum primitive (like dsh-preset-cua wait_settle): return as soon as
+        the screen has reacted and gone quiet (~130 ms), instead of a blind sleep."""
+        timeout_s = max(0.2, min(timeout_ms, 6000) / 1000.0)
+        start_m = time.monotonic()
+        deadline = start_m + timeout_s
+        quiet_s = 0.13
+        min_early = min(0.10, timeout_s * 0.2)
+        saw_change = False
+        last_change_m = start_m
+        last_changes = getattr(self.ring, "changes", 0)
+        prev_cmd = self._last_mutating_cmd
+        prev_verb = getattr(prev_cmd, "verb", "") if prev_cmd is not None else ""
+        fg_t0 = ""
+        try:
+            from .native_win import foreground_window_desc
+            fg_t0 = foreground_window_desc()
+        except Exception:
+            pass
+        # App launches / windows switching often take >0.4s before first paint: don't bail early
+        early_bail_s = min(timeout_s, 1.5) if prev_verb in ("open", "window") else min(timeout_s, 0.35)
+        while time.monotonic() < deadline:
+            if self.killswitch.stopped or self.interrupted.is_set():
+                break
+            c = getattr(self.ring, "changes", last_changes)
+            now_m = time.monotonic()
+            if c != last_changes:
+                last_changes = c
+                last_change_m = now_m
+                saw_change = True
+            elapsed_m = now_m - start_m
+            quiet_m = now_m - last_change_m
+            # Screen changed and has been quiet for 130ms -> ready immediately
+            if saw_change and quiet_m >= quiet_s and elapsed_m >= min_early:
+                elapsed_ms = int((time.monotonic() - start_m) * 1000)
+                timing.extra["verdict"] = "allow"
+                timing.extra["settled_ms"] = elapsed_ms
+                self.confirmed.append(f"{timing.command} (ok, {elapsed_ms}ms)")
+                self.feedback.append(f"Screen settled ({elapsed_ms} ms).")
+                self.print(f"  settle: settled in {elapsed_ms} ms")
+                self._finish_timing(timing)
+                return
+            # Screen never changed at all: don't burn the full timeout on a no-op
+            # Foreground window changed (app opened & came to front): give 150ms extra settle then go
+            if prev_verb in ("open", "window") and elapsed_m >= 0.4 and elapsed_m < early_bail_s:
+                try:
+                    from .native_win import foreground_window_desc as _fgd
+                    if _fgd() != fg_t0:
+                        last_change_m = time.monotonic() - 0.05  # treat as change so quiet check triggers
+                        saw_change = True
+                        early_bail_s = min(early_bail_s, elapsed_m)
+                except Exception:
+                    pass
+            if not saw_change and elapsed_m >= early_bail_s:
+                elapsed_ms = int(elapsed_m * 1000)
+                timing.extra["verdict"] = "allow"
+                self.confirmed.append(f"{timing.command} (ok, quiet {elapsed_ms}ms)")
+                self.feedback.append(
+                    f"No new screen change within {elapsed_ms} ms. "
+                    "If this step was expected to open a window or navigate, check the current screenshot before clicking further."
+                )
+                self.print(f"  settle: quiet (no change) after {elapsed_ms} ms")
+                self._finish_timing(timing)
+                return
+            await asyncio.sleep(0.04)
+        elapsed_ms = int((time.monotonic() - start_m) * 1000)
+        timing.extra["verdict"] = "allow"
+        self.confirmed.append(f"{timing.command} (timeout {elapsed_ms}ms, proceeding)")
+        self.feedback.append(f"settle waited up to {timeout_ms} ms; screen still changing or max timeout reached.")
+        self.print(f"  settle: timeout after {elapsed_ms} ms")
+        self._finish_timing(timing)
+
+    def _text_in_table(self, table, needle: str) -> bool:
+        if table is None or not getattr(table, "elements", None):
+            return False
+        nl = needle.lower()
+        for el in table.elements.values():
+            title = str(el.get("title") or "") + " " + str(el.get("value") or "")
+            if nl in title.lower():
+                return True
+        return False
+
+    async def _do_waitfor(self, text: str, timing: ActionTiming) -> None:
+        """Cerebellum primitive: poll local UIA elements (no LLM round-trip) until
+        `text` appears on screen; on timeout, abort the remaining batch steps."""
+        # Optional trailing timeout in ms is parsed into timing.extra via args, else default 2500
+        timeout_ms = int(timing.extra.get("waitfor_timeout_ms") or 2500)
+        timeout_s = max(0.3, min(timeout_ms, 6000) / 1000.0)
+        start_m = time.monotonic()
+        deadline = start_m + timeout_s
+        poll_i = 0
+        found = self._text_in_table(self.table, text)
+        while not found and time.monotonic() < deadline:
+            if self.killswitch.stopped or self.interrupted.is_set() or self._exec_abort_batch is not None:
+                break
+            await asyncio.sleep(0.15)
+            poll_i += 1
+            frame = self.ring.newest()
+            if frame is None:
+                continue
+            # Rescan UIA every 150ms (fast cached read; capped at 0.8s per scan)
+            try:
+                from .uia_win import element_table as _uia_t
+                t = await asyncio.wait_for(
+                    self._run_uia_guarded(_uia_t, frame, self.space), timeout=0.8
+                )
+                if t is not None:
+                    self.table = t
+                found = self._text_in_table(t, text)
+            except Exception:
+                pass
+        elapsed_ms = int((time.monotonic() - start_m) * 1000)
+        timing.dispatched_t = self.clock.now()
+        if found:
+            timing.extra["verdict"] = "allow"
+            self.confirmed.append(f'{timing.command} (ok, found in {elapsed_ms}ms)')
+            self.feedback.append(f'waitfor "{text}": appeared ({elapsed_ms} ms).')
+            self.print(f'  waitfor: found "{text}" in {elapsed_ms} ms')
+        else:
+            timing.extra["verdict"] = "deny"
+            timing.extra["error"] = f'waitfor timeout: "{text}" not found within {timeout_ms} ms'
+            self.feedback.append(
+                f'waitfor "{text}" TIMED OUT after {elapsed_ms} ms (text not found in current UI controls). '
+                "Remaining batch steps were skipped. Inspect the new screenshot to see where the screen actually is."
+            )
+            self.print(f'  waitfor: NOT FOUND "{text}" after {elapsed_ms} ms')
+        self._finish_timing(timing)
+
     def _response_timeout_for(self, cmd: Command | None) -> float:
         """v18 fixed: shared settle/watcher timeout by action type."""
         wait_s = self.cfg.app_response_timeout_s
         if cmd is not None:
             if cmd.verb in ("open", "window", "close", "maximize", "restore", "fullscreen", "web"):
-                wait_s = max(wait_s, 1.2)
+                wait_s = max(wait_s, 0.8)
             elif cmd.verb in ("press", "el_press", "el_double"):
                 wait_s = max(wait_s, 0.9)
         return wait_s
@@ -2386,9 +2605,34 @@ class Brain:
             try:
                 from .native_win import foreground_window_desc
                 fg_desc = foreground_window_desc()
-                parts["feedback"] = [f"Current foreground window: {fg_desc}"] + list(self.feedback)
+                parts["feedback"] = [f"FOREGROUND NOW: {fg_desc}"] + list(self.feedback)
             except Exception:
                 pass
+        # Goal-keyword anti-repeat banner: if task asks to search/type "X" and X is already
+        # visible in the foreground window title or recent confirmed commands, tell the model
+        # explicitly not to type it again.
+        raw_t_ctx = str(getattr(self, "task", "") or "")
+        user_raw = raw_t_ctx.rsplit("【用户指令】", 1)[-1] if "【用户指令】" in raw_t_ctx else raw_t_ctx
+        user_raw = re.split(r"【(?:自然回应|极速打包)", user_raw)[0].strip()
+        fg_now = ""
+        if sys.platform == "win32":
+            try:
+                from .native_win import foreground_window_desc as _fgd2
+                fg_now = _fgd2()
+            except Exception:
+                pass
+        m_goal = re.search(r"(?:搜索|搜一下|搜|输入|查找|百度一下)\s*([^，。！？\n]{1,20})", user_raw)
+        if m_goal:
+            kw = m_goal.group(1).strip().strip('"\'“”')
+            if kw and not kw.startswith(("框", "索", "词", "栏", "一下")):
+                already_typed = any(f'type' in c and kw in c for c in self.confirmed)
+                in_title = kw.lower() in fg_now.lower()
+                if already_typed or in_title:
+                    parts["feedback"] = [
+                        f'IMPORTANT: You have ALREADY typed/searched "{kw}" in this task (in foreground title={in_title}). '
+                        f'The current foreground window is: {fg_now}. '
+                        f'DO NOT run `type` with "{kw}" again! Do NOT press Return again. Just write done "已搜索{kw}" immediately.'
+                    ] + list(parts["feedback"] or [])
         context = build_context(**parts)
         # Private hints (the user's memory) and per-app notes reach the model but never the run log.
         logged = build_context(
@@ -2436,10 +2680,42 @@ class Brain:
                 cmd, timing, assessment, plan = item
                 if self._hold is not None:
                     await self._hold.wait()  # an overlapped step_done may still end the task
+                if self._exec_abort_batch is not None and cmd.verb not in ("release", "move"):
+                    # Same-batch failure barrier: never fire later steps of a plan
+                    # whose earlier step failed (e.g. click missed -> do NOT type/enter!).
+                    if assessment is not None:
+                        assessment.cancel()
+                    timing.dispatched_t = self.clock.now()
+                    timing.extra["verdict"] = "skipped"
+                    timing.extra["skipped"] = "batch_aborted"
+                    self.confirmed.append(f"{cmd.as_written} (skipped: earlier batch step failed)")
+                    self.print(f"  SKIPPED {cmd.raw}: batch aborted earlier")
+                    self._log("batch_guard_skip", line=cmd.as_written)
+                    self._finish_timing(timing)
+                    continue
                 await self._dispatch(cmd, timing, frame, assessment, plan)
                 if self.killswitch.stopped or timing.extra.get("skipped"):
                     continue  # the lines left in the queue are skipped as interrupted
-                if cmd.verb in MUTATING and timing.extra.get("verdict") != "deny":
+                # Only REAL execution errors / stale-target / waitfor-timeout / safety denials abort the batch.
+                # Guard-skips (unrequested maximize/fullscreen, duplicate open already achieved, repeat) are benign:
+                # the goal is still fine, let following `done` or next safe step continue!
+                benign_skip = bool(
+                    timing.extra.get("duplicate_open")
+                    or timing.extra.get("unrequested_resize")
+                    or (cmd.verb == "maximize" and "did NOT ask" in " ".join(self.feedback[-2:]))
+                    or (cmd.verb == "fullscreen" and "did NOT ask" in " ".join(self.feedback[-2:]))
+                    or cmd.verb in ("say", "note", "task")
+                )
+                failed_step = (
+                    (timing.extra.get("verdict") == "deny" and not benign_skip)
+                    or (bool(timing.extra.get("error")) and not timing.extra.get("duplicate_open"))
+                )
+                if failed_step and cmd.verb != "release":
+                    self._exec_abort_batch = (
+                        f"{cmd.as_written} failed/denied; remaining lines in this reply were skipped. "
+                        "Look at the new screenshot and plan from where the batch stopped."
+                    )
+                elif cmd.verb in MUTATING and timing.extra.get("verdict") != "deny":
                     self._turn_mutated = True
                 if not self.cfg.dry_run and cmd.verb in MUTATING:
                     w = asyncio.create_task(self._watch_app_response(timing, cmd))
@@ -2487,6 +2763,7 @@ class Brain:
                     self.feedback.append(f"rejected {p.raw!r}: {p.reason}")
                     self._log("rejected", raw=p.raw, reason=p.reason)
                     rejected = True
+                    self._exec_abort_batch = f"Command rejected: {p.raw} ({p.reason}); later batch lines skipped."
                     continue
                 n_cmds += 1
                 self._turn_commands = n_cmds  # a line went to the dispatcher: this turn is never planned again
@@ -2610,6 +2887,8 @@ class Brain:
             reordered_chunks=guard.reordered,
             restarts=guard.restarts,
         )
+        if self._exec_abort_batch and not self._stopping():
+            self.feedback.append(self._exec_abort_batch)
         if skipped:
             shown = "; ".join(repr(raw[:80]) for raw in skipped[:5]) + ("; ..." if len(skipped) > 5 else "")
             self.feedback.append(
@@ -2781,7 +3060,12 @@ class Brain:
             moved = self._moved_since_mutation(self._last_posted_client_t)
             if changed is None and not moved and self._last_mutating_cmd is not None:
                 cmd = self._last_mutating_cmd
+                # In browser searches pressing Return often opens a NEW background/current tab
+                # without changing the old page's pixels: never block done for Return.
                 if cmd.verb == "press" and "return" in cmd.args.get("keys", []):
+                    self._last_mutating_cmd = None
+                    return False
+                if False:
                     no_change = True
                     self.feedback.append(
                         f"No visible screen change after {cmd.as_written}. "
@@ -3006,6 +3290,7 @@ class Brain:
                 and not self._stroke_capped  # a drawing cut at the stroke limit is not finished
                 and self.cfg.early_done_threshold is not None
                 and self.decider is not None
+                and getattr(self.decider, "name", "") != "local"  # local heuristic always returns 0.5: pure latency, never verifies
                 and not self.cfg.dry_run
             ):
                 # Overlap: the planner starts on the same frame while step_done
@@ -3021,6 +3306,7 @@ class Brain:
             changes0 = getattr(self.ring, "changes", None)
             self._model_failed = False
             self._turn_commands = 0
+            self._exec_abort_batch = None
             # _turn hands these to the model and clears them; a turn planned
             # again after a model blip gets them back.
             feedback_before, images_before = list(self.feedback), list(self.extra_images)
@@ -3107,6 +3393,18 @@ class Brain:
                 result.status = "done"
                 result.summary = self._done_summary or " ".join(self.said[-2:]) or "answered"
                 break
+            # Early bail-out: 3 consecutive turns produced 0 executable commands (all rejected/no valid lines)
+            # -> stop cleanly instead of burning all 10 turns for 20s.
+            if n == 0 and not self._done_summary and not self.killswitch.stopped:
+                zero_streak = int(getattr(self, "_zero_cmd_turns", 0)) + 1
+                self._zero_cmd_turns = zero_streak
+                if zero_streak >= 3:
+                    result.status = "stopped"
+                    result.summary = "连续多轮未生成可执行动作，已自动停止（请重新描述目标或确认窗口已打开）"
+                    self._log("zero_cmd_stop", turn=turn)
+                    break
+            elif n > 0:
+                self._zero_cmd_turns = 0
             if self._done_summary is None and self._asked():
                 # The model needs the user (the prompt says: use say). Another
                 # turn would only ask again on the same screen; the user
@@ -3135,9 +3433,9 @@ class Brain:
                     result.status, result.summary = "unverified", summary
                     result.error = "model said done but its last action changed nothing on screen (no turns left)"
                     break
-                p = await self._verify_done(summary) if self.cfg.verify_done else None
+                p = await self._verify_done(summary) if (self.cfg.verify_done and getattr(self.decider, 'name', '') != 'local') else None
                 result.verified_p = p
-                if self.cfg.verify_done and not self.cfg.dry_run and p is None:
+                if self.cfg.verify_done and not self.cfg.dry_run and p is None and getattr(self.decider, 'name', '') != 'local':
                     # The action may have succeeded. A missing verdict is no reason to repeat it.
                     result.status, result.summary = "unverified", summary
                     result.error = (

@@ -1,6 +1,62 @@
 # Changelog
 
-## v20 (2026-12-24)
+## v20 — Final Revision (2026-12-24 evening)
+
+- **Default dialog mode -> Hold-to-talk (`ptt`)**:
+  - Fresh installs and missing/corrupt config default to `ptt` (hold Right Ctrl to talk, release to execute).
+  - Users can switch to double-tap wake-word hands-free (`小艺` continuous) anytime in Settings -> 对话模式; choice persists.
+  - PTT settings card label updated to 「按住说话 · 长按右 Ctrl（默认）」.
+
+- **Speed overhaul: macro batching + local cerebellum primitives**:
+  - New planner primitives `settle [ms]` (returns as soon as screen pixels stay quiet ~130ms instead of blind sleeps) and
+    `waitfor "文字" [ms]` (polls local UIA controls until target text appears; on timeout skips remaining batch lines).
+  - Prompt rewritten for compact multi-step batching (up to 12–16 lines per turn, no intermediate `say` progress spam).
+  - Adaptive thinking fixed: simple commands run with `thinking` disabled (`off`); only genuinely complex form/data tasks use `low`
+    (previous bug forced `medium` when `thinking: true`). Default config `max_tokens` tightened 32000 -> 16000.
+  - Same-batch failure barrier: a failed/denied/timed-out step skips remaining mutating lines in that reply, then replans from a
+    fresh screenshot — without killing the whole task on a single missed click. Benign guard-skips (unrequested maximize, duplicate
+    `open`) no longer abort the batch's trailing `done`. Early bail-out after 3 consecutive zero-command turns.
+  - New `freefall/brain/dsml.py`: streaming converter for DeepSeek `<｜｜DSML｜｜>` tool XML and OpenAI `tool_calls` deltas,
+    eliminating empty `commands: 0` turns.
+
+- **Never maximize/fullscreen unless explicitly asked**:
+  - Prompt + personal memory rules + hard execution guard (`maximize`, `fullscreen`, `win+up` all blocked unless the user's
+    current instruction asks for 最大化/全屏/铺满; `不要最大化` and `退出全屏` excluded).
+
+- **Drive / This PC local instant open & strict window matching**:
+  - Local instant `open` now recognizes 我的C盘 / 此电脑的C盘 / 本地磁盘 (C:) / 小电脑, strips trailing punctuation, and maps
+    drive windows strictly by root title (`本地磁盘 (C:)`, `系统 (C:)`, `C:`) — no longer misidentifies unrelated folder windows
+    whose title contains a `C:\` path.
+  - Fixed drive-path targets `open "C:\"` being rejected as URL scheme or unterminated quote, and Windows non-ASCII URLs
+    (e.g. Baidu/Bilibili search URLs with Chinese keywords) now get percent-encoded before ShellExecute.
+
+- **Search & typing anti-duplication**:
+  - Site-specific search routes to direct search URLs (`search.bilibili.com/all?keyword=`, `baidu.com/s?wd=`); unified conflicting
+    memory/hint instructions (removed Ctrl+L vs URL conflict and taskbar-icon vs `open` conflict); prompt rule bloat cut, task
+    history window reduced 20 -> 5.
+  - Duplicate identical `type` within 20s skipped (live mode); `Ctrl+A` select-all scoped strictly to `type #N` element fields
+    so plain desktop typing never selects desktop icons. `unverified` status false-positives with local decider fixed.
+
+- **UI & packaging polish**:
+  - Compact collapsed HUD card `400x142` (expanded history & settings pages keep 440px layout), bottom buttons realigned.
+  - Unified `ydive.ico` used by system tray and desktop shortcut (loaded via `LoadImageW`); `install_new_pc.ps1` copies `ydive.ico`,
+    sets shortcut icon, installs `numpy` for speaker lock, and updates final startup instructions.
+
+## v20 (2026-12-24, earlier batch)
+
+- **Desktop-app experience: system tray, desktop shortcut & toggleable auto-start**:
+  - New zero-dependency `tray_app.py` (pure Win32): persistent tray icon while running in the
+    background (left-click opens Settings; right-click menu has Open Settings, Wake Voice,
+    Auto-start checkbox, and "彻底退出 Ydive").
+  - "彻底退出" really terminates the whole process: releases inputs, stops recording/tasks,
+    removes tray icon, unhooks keyboard/mouse hooks and calls `os._exit(0)` (stray WM_QUIT
+    resilience does NOT swallow intentional tray quit; includes a 4s watchdog).
+  - Desktop shortcut `Ydive 语音助手.lnk` created on Desktop: launching it when already running
+    signals named event `Local\YdiveVoiceWake` so the existing instance pops Settings and the
+    second process exits (never two daemons).
+  - Auto-start toggle via HKCU `Run\YdiveVoice` (no admin); synced between Settings main page
+    ("开机自启动" card) and tray menu. Legacy Startup-folder shortcut retired to Recycle Bin to
+    prevent double launch. Installer creates the desktop shortcut and Run-key entry (`-NoAutoStart` to skip).
 
 - **Instant native open with forced foreground + zero duplicate windows**:
   - `open "此电脑"` opens native This PC (`shell:MyComputerFolder`, drives view) and brings its
