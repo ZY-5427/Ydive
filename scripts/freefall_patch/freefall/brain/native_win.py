@@ -506,6 +506,13 @@ def _resolve_exe_candidates(cands) -> str | None:
     return None
 
 
+_ALIASES.update({
+    "腾讯会议": ("wemeetapp.exe",),
+    "我的腾讯会议": ("wemeetapp.exe",),
+    "会议软件": ("wemeetapp.exe",),
+})
+
+
 def resolve_open_target(target: str) -> tuple[str, str]:
     s = " ".join((target or "").split()).strip('"“”').rstrip("。！？.!?").strip()
     if not s:
@@ -820,8 +827,89 @@ def shell_open(target: str, dry_run: bool = False) -> str:
         # App launched but window not yet detected (slow start)
         return f'launched "{res}" (window still starting; do NOT open again — switch with window command if needed)'
 
-    label = {"url": "URL in default browser", "file": "file", "app": "app"}.get(kind, kind)
-    return f'opened {label}: "{res}"'
+    # --- Universal foreground bringer for .lnk apps, UWP apps, non-exe targets (WPS, Tencent Meeting, DingTalk, etc.) ---
+    # ROOT DESIGN RULE: user asked to OPEN/SHOW something -> it must be shown in the foreground, never left flashing on taskbar.
+    # (Only URL opens are handled by the browser's own tab switch above, and we ALSO bring the browser window forward for URLs.)
+    target_hint = re.sub(r"[.\s]+$", "", (target or "").strip().lower())
+    # Known executable names associated with this app target (to match process stem of spawned window)
+    exe_stems_hint: set[str] = set()
+    if target_exe_stem:
+        exe_stems_hint.add(target_exe_stem)
+    if low in _ALIASES:
+        for a in _ALIASES[low]:
+            exe_stems_hint.add(a.lower().removesuffix(".exe"))
+    # Also known app mapping (腾讯会议 -> wemeetapp, 钉钉 -> dingtalk, 飞书 -> feishu, WPS -> wps)
+    _COMMON_PROC_MAP = {
+        "腾讯会议": ("wemeetapp", "wemeet", "tencentmeeting"),
+        "会议": ("wemeetapp", "wemeet"),
+        "钉钉": ("dingtalk",),
+        "飞书": ("feishu", "lark"),
+        "wps": ("wps", "wpsoffice", "et", "wpp"),
+        "steam": ("steam",),
+        "企业微信": ("wxwork",),
+    }
+    if target_hint in _COMMON_PROC_MAP:
+        exe_stems_hint.update(_COMMON_PROC_MAP[target_hint])
+    for wn_list in (_SINGLETON_SWITCH_APPS.get(low, ()),):
+        exe_stems_hint.update(w.lower().removesuffix(".exe") for w in wn_list)
+
+    # URL opens: bring the browser window to front too so user sees the page (unless user explicitly wants background)
+    if kind == "url":
+        time.sleep(0.6)
+        try:
+            bws = [(h, t) for (h, t, ex) in _visible_top_windows()
+                   if ex in ("msedge", "chrome", "firefox", "browser") and h not in pre_hwnds]
+            if not bws:
+                # Or a browser that navigated an existing window (same hwnd as pre_hwnds) — find visible browser
+                bws = [(h, t) for (h, t, ex) in _visible_top_windows()
+                       if ex in ("msedge", "chrome", "firefox") and any(k in t for k in ("哔哩", "bilibili", "http", "百度", "bing", "google")) or ex in ("msedge", "chrome")]
+            if bws:
+                _bring_any_to_front(bws)
+        except Exception:
+            pass
+        return f'opened URL in default browser and brought browser to FOREGROUND: "{res}"'
+
+    # For apps / files / folders opened via .lnk or custom handlers: poll up to 5s for a new visible window and force front
+    found_t_app = None
+    for _ in range(40):  # up to 5.0s (heavy apps like Tencent Meeting can take 2-4s to create main window)
+        time.sleep(0.12)
+        try:
+            wins = _visible_top_windows()
+        except Exception:
+            continue
+        news = []
+        for (h, t, ex) in wins:
+            if h in pre_hwnds:
+                continue
+            # Ignore tiny utility/splash/toast windows that stay alive after the main app window
+            # Prefer matching by exe stem or app name in window title
+            ex_l = (ex or "").lower()
+            t_l = (t or "").lower()
+            match_ex = any(s and (s in ex_l or ex_l.startswith(s)) for s in exe_stems_hint)
+            match_title = len(target_hint) >= 2 and target_hint in t_l
+            if match_ex or match_title:
+                news.append((h, t))
+        if not news and _ > 6:
+            # Fallback: app was ALREADY open (minimized to taskbar before launch) -> its hwnd is in pre_hwnds.
+            # Match visible windows of this app's process/title and bring them forward anyway.
+            for (h, t, ex) in wins:
+                ex_l = (ex or "").lower()
+                t_l = (t or "").lower()
+                if any(s and s in ex_l for s in exe_stems_hint if len(s) >= 4) or (len(target_hint) >= 2 and target_hint in t_l):
+                    news.append((h, t))
+        if news:
+            # Give app 150ms to finish initializing its main window, then force foreground
+            time.sleep(0.15)
+            found_t_app = _bring_any_to_front(news)
+            # Double-check foreground took effect (against Windows foreground lock); retry once
+            if _user32.GetForegroundWindow() not in [h for (h, _t) in news]:
+                _bring_any_to_front(news)
+            return f'opened and brought window "{found_t_app}" to the FOREGROUND in front of all other windows (task complete, do NOT open again)'
+
+    return (
+        f'launched "{res}" and watched up to 5s, window not yet visible (may still be loading in taskbar). '
+        f'Do NOT run open again — issue window "{target or "应用"}" or press its taskbar icon once to bring it to the FOREGROUND.'
+    )
 
 
 WM_CLOSE = 0x0010
