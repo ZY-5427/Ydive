@@ -530,6 +530,8 @@ class Brain:
         self._last_ineff_msg: str | None = None
         self._recent_click_pts: list[tuple[float, float, float]] = []  # (mono_t, shot_x, shot_y) of posted clicks
         self._turn_click_boxes: list[tuple[int, int]] = []  # coarse buckets clicked in current turn
+        self._opened_targets: set[str] = set()  # targets already opened in THIS task (prevent repeated app/tab spawning)
+        self._taskbar_clicks: dict[str, float] = {}  # coarse taskbar slot -> last click mono time
 
     def _click_sig(self, cmd: Command) -> str | None:
         """Stable identity for a click / element press across turns (v18 B9)."""
@@ -1476,6 +1478,30 @@ class Brain:
         # screen has not changed since the last try is almost always a miss:
         # refuse it locally with actionable feedback instead of burning a turn.
         click_sig = self._click_sig(cmd) if cmd.verb in ("click", "double", "el_press", "el_double") else None
+        # Taskbar icon anti-rapid-click: clicking the same taskbar icon repeatedly toggles/minimizes or spawns windows.
+        if cmd.verb in ("click", "el_press", "double") and frame is not None:
+            _px_t, _py_t = self._approx_click_xy(cmd, frame)
+            if _px_t is not None and _py_t is not None and _py_t > frame.height * 0.91:
+                now_tb = time.monotonic()
+                slot = str(int(_px_t // 48))
+                last_tb = self._taskbar_clicks.get(slot, 0.0)
+                if now_tb - last_tb < 8.0:
+                    self._not_run(cmd)
+                    if assessment is not None:
+                        assessment.cancel()
+                    await self.gate.finalize(cmd, Verdict("deny", "taskbar rapid-click guard"))
+                    timing.dispatched_t = self.clock.now()
+                    timing.extra["verdict"] = "deny"
+                    timing.extra["taskbar_guard"] = True
+                    msg = ("You just clicked that taskbar icon a moment ago; clicking again will minimize it or open a duplicate window. "
+                           "Do NOT click taskbar icons repeatedly: switch to an open window with window AppName, or launch an app/URL directly with open Target (only ONCE).")
+                    self.feedback.append(msg)
+                    self.confirmed.append(f"{cmd.as_written} (skipped: taskbar rapid-click)")
+                    self.print("  SKIPPED taskbar rapid click")
+                    self._finish_timing(timing)
+                    return
+                self._taskbar_clicks[slot] = now_tb
+
         # Hard anti-spam (independent of ring.changes / animations):
         # (a) max ONE click per coarse 32-px cell within a single turn;
         # (b) max 2 clicks within the same 48x48 screen area over a 10-second window.
@@ -1583,6 +1609,27 @@ class Brain:
                 cmd, timing, lambda: close_window(cmd.args["text"], dry_run=bool(self.cfg.dry_run))
             )
             return
+        if cmd.verb == "open":
+            # Hard dedup: never fire the exact same `open` twice in one task — a second open
+            # spawns a new browser tab/window when the first is merely still loading.
+            norm_target = " ".join(str(cmd.args.get("text") or "").lower().split())
+            if norm_target in self._opened_targets:
+                self._not_run(cmd)
+                if assessment is not None:
+                    assessment.cancel()
+                timing.dispatched_t = self.clock.now()
+                timing.extra["verdict"] = "deny"
+                timing.extra["duplicate_open"] = True
+                msg = (f"You ALREADY ran open on {cmd.args.get('text')!r} earlier in this task. Do NOT repeat open — it spawns duplicate tabs/windows. "
+                       "Look at the current screenshot: if the app/window exists in the background, switch to it with window AppName (or its app name); "
+                       "if it is still loading, issue wait 800 and check the screenshot next turn.")
+                self.feedback.append(msg)
+                self.confirmed.append(f"{cmd.as_written} (skipped: duplicate open in this task)")
+                self.print(f"  SKIPPED {cmd.raw}: duplicate open prevented")
+                self._log("duplicate_open_blocked", target=norm_target)
+                self._finish_timing(timing)
+                return
+            self._opened_targets.add(norm_target)
         if cmd.verb == "open" and sys.platform == "win32":
             # Local patch: Windows CLI can open folders/files/URLs/apps itself.
             if assessment is not None:

@@ -8,7 +8,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-00A4EF?style=flat-square&logo=windows)](#)
 [![License](https://img.shields.io/badge/license-MIT-30D158?style=flat-square)](LICENSE)
 
-把 [Freefall](https://github.com/walidboulanouar/freefall)（v0.3.0 Windows 预览版）变成中文语音桌面助手的 Windows 配置与补丁包（版本：**v19**）：
+把 [Freefall](https://github.com/walidboulanouar/freefall)（v0.3.0 Windows 预览版）变成中文语音桌面助手的 Windows 配置与补丁包（版本：**v20**，Release 页提供 v20 完整包）：
 
 > 双击右 Ctrl 免提说话 → 火山引擎「豆包流式语音识别 2.0」实时上屏 → DeepSeek 视觉规划 + UIA 元素定位 + Freefall 整屏执行 → 屏幕底部胶囊 HUD 与屏缘状态光晕。
 

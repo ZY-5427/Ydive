@@ -1507,6 +1507,8 @@ class Capsule:
                 return
             st = snap.get("state", "running")
             color, label = self.STATES.get(st, self.STATES["running"])
+            if snap.get("phase_label"):
+                label = snap["phase_label"]
             hh_now = self.EXPANDED_H if self._expanded[0] else self.H
             cv.delete("all")
             for inset, fill in ((0.0, self.EDGE), (1.3, self.PILL)):
@@ -3765,6 +3767,17 @@ class VoiceDaemon:
                 "final": None, "toggle": None, "history": []}
 
     def ui(self, **kw) -> None:
+        if kw.get("state") == "thinking":
+            # Label honesty: "深度思考中…" only when thinking is enabled AND effort is medium;
+            # otherwise it is just waiting for model response -> "等待响应…".
+            try:
+                think_on = bool(load_task_model().get("thinking"))
+            except Exception:
+                think_on = False
+            eff = getattr(self, "_task_effort", None) or ("medium" if think_on else "off")
+            kw["phase_label"] = "深度思考中…" if (think_on and eff == "medium") else "等待响应…"
+        elif "phase_label" in self.snap:
+            self.snap.pop("phase_label", None)
         if self._closed_latched and not self._task_active():
             # Closed/cancelled by the user: never let late ASR/stream callbacks pop the HUD back.
             return
@@ -5854,12 +5867,34 @@ def main() -> int:
     )
     log(f"voice trigger ready: double-click {HOTKEY_NAME} to wake & listen hands-free; single click pauses a running task or listening (click again to resume); double-click again cancels & closes (mode={mode})")
 
+    # Resilient Win32 message pump:
+    # - WM_QUIT (wParam == 0 or msg.message == WM_QUIT) must NEVER silently terminate the daemon;
+    #   stray system broadcasts or hook timeouts can deliver WM_QUIT to a window-less pump.
+    # - GetMessageW == -1 (error) logs once and continues instead of breaking out.
+    # - A 200ms timer keeps the pump pumping and lets low-level hooks run reliably.
+    WM_QUIT_MSG = 0x0012
+    WM_TIMER_MSG = 0x0113
+    user32.SetTimer(None, 0xC0FFEE, 200, None)  # per-thread timer so GetMessage always has work
     msg = wt.MSG()
-    while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+    quit_count = 0
+    err_count = 0
+    while True:
+        rc = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+        if rc == -1:
+            err_count += 1
+            if err_count <= 5 or err_count % 50 == 0:
+                log(f'message pump GetMessageW returned -1 (err #{err_count}) -> continuing')
+            time.sleep(0.02)
+            continue
+        if rc == 0 or msg.message == WM_QUIT_MSG:
+            quit_count += 1
+            if quit_count <= 5 or quit_count % 10 == 0:
+                log(f'message pump swallowed WM_QUIT #{quit_count} (stray quit ignored; process stays alive)')
+            # Re-arm timer in case queue was reset
+            user32.SetTimer(None, 0xC0FFEE, 200, None)
+            continue
         user32.TranslateMessage(ctypes.byref(msg))
         user32.DispatchMessageW(ctypes.byref(msg))
-    user32.UnhookWindowsHookEx(hook)
-    return 0
 
 
 if __name__ == "__main__":
