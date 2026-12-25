@@ -2570,6 +2570,87 @@ NB_BUFFERS = 16
 BUFFER_BYTES = 3200  # 100 ms of 16 kHz mono s16
 
 
+
+# ---- Microphone system-mute guard (Win+Alt+K / laptop Fn mic key auto-recovery) ----
+class _MMDevice(ctypes.Structure):
+    pass
+
+
+_MMD_VTABLE_T = ctypes.CFUNCTYPE(ctypes.HRESULT)
+
+
+def _vcall(ptr, idx, restype, argtypes, *args):
+    raw = ptr.value if isinstance(ptr, ctypes.c_void_p) else ptr
+    vt = ctypes.cast(ctypes.c_void_p.from_address(raw).value, ctypes.POINTER(ctypes.c_void_p))
+    fn = ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(vt[idx])
+    return fn(raw, *args)
+
+
+def ensure_mic_unmuted() -> bool:
+    """Ensure Windows default capture endpoint is NOT system-muted (checked on every mic open).
+
+    Mute can be toggled silently by Win+Alt+K or laptop Fn-mic hardware keys; when muted,
+    waveIn still returns buffers full of zeros (peak ~1), so ASR always returns empty.
+    Pure ctypes COM call (~1 ms, no subprocess). Returns True if unmuted or fixed.
+    """
+    if sys.platform != "win32":
+        return True
+    ole32 = ctypes.WinDLL("ole32")
+    ole32.CoCreateInstance.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wt.DWORD, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    ole32.CoCreateInstance.restype = ctypes.HRESULT
+    enum_ptr = ctypes.c_void_p()
+    dev_ptr = ctypes.c_void_p()
+    ev_ptr = ctypes.c_void_p()
+    try:
+        import uuid as _u
+        clsid_u = _u.UUID("BCDE0395-E52F-467C-8E3D-C4579291692E").bytes_le
+        iid_mm = _u.UUID("A95664D2-9614-4F35-A746-DE8DB63617E6").bytes_le
+        iid_ev = _u.UUID("5CDF2C82-841E-4546-9722-0CF74078229A").bytes_le
+        buf_c = (ctypes.c_byte * 16).from_buffer_copy(clsid_u)
+        buf_i = (ctypes.c_byte * 16).from_buffer_copy(iid_mm)
+        co_init_done = False
+        try:
+            hr_init = ole32.CoInitializeEx(None, 0)
+            co_init_done = hr_init in (0, 1)  # S_OK or S_FALSE (already initialized)
+        except Exception:
+            co_init_done = False
+        hr = ole32.CoCreateInstance(ctypes.byref(buf_c), None, 1, ctypes.byref(buf_i), ctypes.byref(enum_ptr))
+        if hr != 0 or not enum_ptr.value:
+            return False
+        hr = _vcall(enum_ptr, 4, ctypes.c_long, [ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)], 1, 1, ctypes.byref(dev_ptr))
+        if hr != 0 or not dev_ptr.value:
+            return False
+        buf_ev = (ctypes.c_byte * 16).from_buffer_copy(iid_ev)
+        hr = _vcall(dev_ptr, 3, ctypes.c_long, [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(buf_ev), 1, None, ctypes.byref(ev_ptr))
+        if hr != 0 or not ev_ptr.value:
+            return False
+        mute = wt.BOOL(False)
+        hr_m = _vcall(ev_ptr, 15, ctypes.c_long, [ctypes.POINTER(wt.BOOL)], ctypes.byref(mute))
+        if hr_m == 0 and bool(mute.value):
+            g0 = (ctypes.c_byte * 16)()
+            hr_s = _vcall(ev_ptr, 14, ctypes.c_long, [wt.BOOL, ctypes.c_void_p], False, g0)
+            log(f"mic auto-unmute: system mic was muted (Win+Alt+K or Fn key), SetMute(false) hr={hr_s}")
+        return True
+    except Exception as exc:
+        try:
+            log(f"ensure_mic_unmuted exception: {type(exc).__name__}: {exc}")
+        except Exception:
+            pass
+        return False
+    finally:
+        for p in (ev_ptr, dev_ptr, enum_ptr):
+            if p.value:
+                try:
+                    _vcall(p, 2, ctypes.c_ulong, [])
+                except Exception:
+                    pass
+        if locals().get('co_init_done'):
+            try:
+                ole32.CoUninitialize()
+            except Exception:
+                pass
+
+
 class Recorder:
     """WinMM waveIn -> raw 16 kHz mono s16 PCM in memory.
 
@@ -3182,7 +3263,10 @@ def compose_task(text: str) -> str:
 
 LIVE_PROGRESS_HINT = (
     "\n\n【鼠标视觉操控为主（核心原则）】默认像人一样直接用鼠标键盘在屏幕上操作界面（点击按钮/菜单/选项卡/输入框、右键菜单、拖拽），边看当前最新截图边操作；命令行/shell 只用于简单明确的动作（如 open 开应用或网址、window 切窗口、close 关窗、简单文件读写），禁止用脚本命令替代软件内的鼠标点击操作。"
-    "\n【看屏幕再点，步步核对】每次界面变化后，按当前最新截图和 Elements 里的真实位置点击，绝不凭记忆坐标点；小图标/色块/下拉项看不清先 inspect 放大读刻度再点；点完看一眼下一轮截图确认真的生效了（比如形状确实变红了、窗口确实到前台了）才写 done，没生效就换路径重试，不许谎报完成。"
+    "\n【十字锚点相对纠偏（精准点击关键）】截图上的青色圆环+中心实心点就是鼠标箭头尖真实点击落点（与 Click anchor 坐标一致）。点完后先看青色圆点压在什么位置：若偏到了目标旁边（比如偏到橙色块而不是亮红色块），以十字圆点坐标为基准加减网格偏移量点新位置（例如亮红是橙左边一块约 -17 网格 X，写 crosshair_x-17），严禁原样重复同一个 X Y，也不要只猜绝对坐标。"
+    "\n【自我检查与自我纠正闭环】每步操作后必须在下一轮截图核对目标状态是否真的达成（改颜色=目标形状确实变成要求的亮红色且色卡菜单已关闭，不是只点了填充按钮；开关=蓝/灰状态切对；输入=文字进对框）。没达成：①若菜单/色卡还开着说明没点中色块，继续按十字相对偏移点目标色块，绝不写 done（系统也会拦截菜单未关时的 done）；②看清放大图时 inspect 必须框住菜单/面板里的目标本身（读放大图顶部红色 X 刻度与左侧蓝色 Y 刻度，刻度本身就是全屏 0–1000 网格坐标），不要框画布空白处；③同一处失败两次就换路线（如 Elements 里的菜单项 press #N、或快捷键/功能区入口）。只有亲眼在截图确认成功后才写 done。"
+    "\n【标准色辨认】Office 色卡「标准色」从左到右是：深红（暗红）、亮纯红（标准红，用户说「红色」指这个第 2 个）、橙（第 3 个）、黄（第 4 个），别点成深红、橙色或黄色。"
+    "\n【切窗口/点任务栏禁裸点坐标】用户让「打开/切出任务栏的某应用（如PPT、微信、腾讯会议）」或「把某窗口调到最前」时，直接写 window \"PPT\"（或 window \"演示文稿\"、window \"微信\"，系统原生把已开窗口置顶，绝不会点成旁边的文件夹），或从 Elements 列表里找名称精确匹配的任务栏按钮写 press #N，严禁裸写 click X Y 点任务栏图标（裸坐标会被系统直接拒绝或改道）。"
     "\n【简单操作才用快命令】只让打开某应用/网址/文件夹用 open \"目标\"（开网页后若焦点不在浏览器先 window 切过去再输入），关窗用 close（若弹「是否保存」会停下等你回话），最大化只有用户明确要求才用。优先用可见菜单鼠标点击或通用快捷键（Ctrl+C/V/A/S/Z/L），少用 alt+字母 盲按菜单链。"
 )
 
@@ -3448,9 +3532,14 @@ def is_complex_task(text: str) -> bool:
     )
     if heavy.search(s):
         return True
-    # Visual grounding tasks (clicking specific video/cover/card position) need light reasoning (low)
+    # Visual grounding / precision mouse tasks (colour swatches, fill colour, small toggles,
+    # switches, dropdown palette items, offset positions) need light thinking (low) — with
+    # thinking OFF (off) small models misread adjacent swatches by 10-15 grid units.
     visual = re.compile(
-        r"(播放.*视频|第[一二三四五六七八九十百0-9]+个|视频封面|点.*封面|第一个视频|动态.*视频|找.*卡片)", re.I
+        r"(播放.*视频|第[一二三四五六七八九十百0-9]+个|视频封面|点.*封面|第一个视频|动态.*视频|找.*卡片|"
+        r"填充|颜色|改成.{0,4}色|调成.{0,4}色|染成|色块|色卡|调色|开关|代理|复选框|勾选|"
+        r"左下角|右下角|左上角|右上角|左边.{0,6}|右边.{0,6}|上方.{0,6}|下方.{0,6}|旁边|中间那个|那个形状|"
+        r"红色|蓝色|绿色|黄色|橙色|紫色|灰色|白色|黑色)", re.I
     )
     return bool(visual.search(s))
 
@@ -3545,7 +3634,7 @@ def live_command(text: str) -> list[str]:
     return [
         str(FREEFALL_PYTHON), "-I", "-B", "-X", "utf8", *entry, "run",
         "--provider", spec,
-        "--live", "--yes-live", "--no-confirm", "--text", text, "--max-turns", "10",
+        "--live", "--yes-live", "--no-confirm", "--text", text, "--max-turns", "16",
         "--runs-dir", str(RUNS_DIR / "runs"),
     ]
 
@@ -4388,6 +4477,7 @@ class VoiceDaemon:
                 return  # key down only starts recording in hold-to-talk mode
             self._closed_latched = False
             self.short_tap_deadline = 0.0
+            ensure_mic_unmuted()
             if self.rec is None:
                 if self.engine is None:
                     engine = Recorder()

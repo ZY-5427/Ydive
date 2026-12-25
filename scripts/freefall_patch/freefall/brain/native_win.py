@@ -33,6 +33,8 @@ _ALIASES = {
     "word": ("winword",),
     "excel": ("excel",),
     "ppt": ("powerpnt", "wps"),
+    "演示文稿": ("powerpnt",), "演示文稿1": ("powerpnt",), "powerpoint演示文稿": ("powerpnt",),
+    "幻灯片": ("powerpnt",), "ppt演示文稿": ("powerpnt",), "演示": ("powerpnt",),
     "powerpoint": ("powerpnt", "wps"),
     "prism": ("prism",),
     "zotero": ("zotero",),
@@ -314,6 +316,13 @@ def focus_window(name: str, dry_run: bool = False) -> str:
     if sys.platform != "win32":
         raise RuntimeError("window focus is only implemented on Windows")
     found = _find_window(name)
+    # Generic app descriptions like "PPT" / "演示文稿" / "左下那个PPT" — extract clean app keyword
+    if found is None and sys.platform == "win32":
+        for kw in ("演示文稿", "ppt", "powerpoint", "文档", "word", "表格", "excel", "腾讯会议", "会议", "微信"):
+            if kw in (name or "").lower():
+                found = _find_window(kw)
+                if found:
+                    break
     # Pronoun / generic fallback ("刚才那个文件夹", "刚才的窗口"): focus an already-open Explorer or recent app window
     if found is None and any(k in (name or "") for k in ("刚才", "上次", "那个", "之前")):
         cand_w = _visible_top_windows()

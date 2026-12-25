@@ -640,6 +640,13 @@ class Brain:
         self._last_ineff_sig: str | None = None
         self._last_ineff_changes: int | None = None
         self._last_ineff_msg: str | None = None
+        # Click crosshair + self-check tracking: remember where each click ACTUALLY landed
+        # in the model's coordinate space so we can draw/print it on later screenshots and
+        # attach a zoomed crop around the cursor hotspot automatically.
+        self._last_click_grid: tuple[float, float] | None = None
+        self._auto_zoom_streak: int = 0
+        self._last_auto_zoom_cursor: tuple[float, float] | None = None
+        self._last_click_menu_open: bool = False
         self._recent_click_pts: list[tuple[float, float, float]] = []  # (mono_t, shot_x, shot_y) of posted clicks
         self._turn_click_boxes: list[tuple[int, int]] = []  # coarse buckets clicked in current turn
         self._opened_targets: set[str] = set()  # targets already opened in THIS task (prevent repeated app/tab spawning)
@@ -744,6 +751,18 @@ class Brain:
             draw.line((cx + r // 2, cy, cx + r + 8, cy), fill=(0, 230, 255), width=3)
             draw.line((cx, cy - r - 8, cx, cy - r // 2), fill=(0, 230, 255), width=3)
             draw.line((cx, cy + r // 2, cx, cy + r + 8), fill=(0, 230, 255), width=3)
+            # If the mouse later moved elsewhere (e.g. to a button), also mark the last
+            # click landing spot with a small orange dot + label so the model can see
+            # where that click actually hit.
+            if self._last_click_grid is not None:
+                lx, ly = self._last_click_grid
+                if self.space == NORM1000:
+                    px = lx * frame.width / 1000.0
+                    py = ly * frame.height / 1000.0
+                else:
+                    px, py = lx, ly
+                if abs(px - cx) > 20 or abs(py - cy) > 20:
+                    draw.ellipse((px - 5, py - 5, px + 5, py + 5), fill=(255, 140, 0), outline=(0, 0, 0))
             buf = io.BytesIO()
             im.save(buf, format="JPEG", quality=85)
             return Frame(buf.getvalue(), frame.width, frame.height, frame.t, frame.seq,
@@ -1746,6 +1765,137 @@ class Brain:
         # screen has not changed since the last try is almost always a miss:
         # refuse it locally with actionable feedback instead of burning a turn.
         click_sig = self._click_sig(cmd) if cmd.verb in ("click", "double", "el_press", "el_double") else None
+        # TASKBAR RAW CLICK HARD GUARD (anti wrong-icon): raw X Y on taskbar often lands on the
+        # ADJACENT icon (icons are ~17 grid units apart, models guess 15-30 units off).
+        # Rule: for `click` (left/right, non-#id) whose target Y is on taskbar:
+        #  1) If user task asks to open/switch to an app (PPT/微信/浏览器...) and we can match an
+        #     already-open window -> do window focus_window directly (zero mouse icon guessing).
+        #  2) Otherwise snap to the CLOSEST taskbar UIA button's exact live element (press #N)
+        #     ONLY if within 12 grid units of it; else DENY and give exact button grid centres.
+        if cmd.verb == "click" and frame is not None and not self.cfg.dry_run:
+            _pxc, _pyc = self._approx_click_xy(cmd, frame)
+            if _pxc is not None and _pyc is not None and _pyc > frame.height * 0.935:
+                _raw_x_grid = (_pxc * 1000.0 / max(1, frame.width)) if self.space == NORM1000 else _pxc
+                _raw_y_grid = (_pyc * 1000.0 / max(1, frame.height)) if self.space == NORM1000 else _pyc
+                # Find taskbar buttons in this turn's UIA table (Elements)
+                tb_btns = []
+                if self.table is not None:
+                    try:
+                        for _n, _el in self.table.elements.items():
+                            if str(_el.get('role') or '') not in ('button', 'Button'):
+                                continue
+                            _ecx = _el['x'] + _el['w'] / 2.0
+                            _ecy = _el['y'] + _el['h'] / 2.0
+                            _egy = _ecy * 1000.0 / max(1, frame.height)
+                            if _egy < 935 or _egy > 1010:
+                                continue
+                            _egx = _ecx * 1000.0 / max(1, frame.width)
+                            _lbl = str(_el.get('name') or _el.get('label') or '')
+                            tb_btns.append((_n, _egx, _egy, _lbl, _el))
+                    except Exception:
+                        tb_btns = []
+                # Determine target app keyword from user's actual instruction
+                _task_raw = str(getattr(self, 'task', '') or '')
+                _t_part = _task_raw.rsplit('【用户指令】', 1)[-1] if '【用户指令】' in _task_raw else _task_raw
+                _t_part = re.split(r'【(?:自然回应|极速|鼠标|十字|自我|标准色)', _t_part)[0].strip()
+                # If user's request is 'open / bring up <app>' and matches a taskbar button, use native window switch!
+                _app_aliases = [
+                    (('ppt', '演示文稿', 'powerpoint', '幻灯片'), ('powerpnt', 'powerpoint', '演示文稿'), '演示文稿'),
+                    (('word', '文档'), ('winword', 'word', '文档'), 'Word'),
+                    (('excel', '表格'), ('excel', '表格'), 'Excel'),
+                    (('微信',), ('weixin', 'wechat', '微信'), '微信'),
+                    (('edge', '浏览器'), ('msedge', 'edge', '浏览器'), '浏览器'),
+                    (('chrome', '谷歌浏览器'), ('chrome',), 'Chrome'),
+                    (('qq',), ('qq',), 'QQ'),
+                    (('腾讯会议', '会议'), ('wemeetapp', 'wemeet', '腾讯会议'), '腾讯会议'),
+                    (('记事本',), ('notepad', '记事本'), '记事本'),
+                    (('zcode',), ('zcode',), 'ZCode'),
+                ]
+                _matched_win_name = None
+                _matched_btn = None
+                for _keys, _btnkeys, _winname in _app_aliases:
+                    if any(k in _t_part.lower() for k in _keys):
+                        # Match taskbar button label containing the alias
+                        for (_bn, _bx, _by, _blbl, _bel) in tb_btns:
+                            _bl = _blbl.lower()
+                            if any(bk in _bl for bk in _btnkeys):
+                                _matched_win_name = _winname
+                                _matched_btn = (_bn, _bx, _by, _blbl, _bel)
+                                break
+                        if not _matched_btn and _winname != '浏览器':
+                            _matched_win_name = _winname
+                        break
+                if _matched_win_name and _matched_btn is None:
+                    # Try native window focus directly (also handles minimized windows)
+                    try:
+                        from .native_win import focus_window as _fw_tb
+                        _wmsg = _fw_tb(_matched_win_name, dry_run=False)
+                        if 'foreground=True' in str(_wmsg):
+                            if assessment is not None:
+                                assessment.cancel()
+                            self._not_run(cmd)
+                            await self.gate.finalize(cmd, Verdict('deny', 'replaced raw taskbar click with exact window focus'))
+                            timing.dispatched_t = self.clock.now()
+                            timing.extra['verdict'] = 'allow'
+                            timing.extra['native_window_switch'] = True
+                            self.confirmed.append(f'window "{_matched_win_name}" (ok, replaced blind taskbar click)')
+                            self.feedback.append(
+                                f'Instead of blind taskbar click ({round(_raw_x_grid)}), system directly brought the '
+                                f'"{_matched_win_name}" window to front: {_wmsg}. VERIFY on screenshot that this IS the app '
+                                f'user wanted before writing done. Do NOT click taskbar raw coordinates.'
+                            )
+                            self._log('taskbar_click_replaced_by_window', target=_matched_win_name, from_line=cmd.as_written)
+                            self._finish_timing(timing)
+                            return
+                    except Exception as _ew:
+                        self._log('taskbar_window_switch_err', error=str(_ew)[:200])
+                # Choose taskbar button: prefer _matched_btn if given; otherwise nearest button ONLY if within 10 grid X
+                _chosen = None
+                if _matched_btn is not None:
+                    _chosen = _matched_btn
+                elif tb_btns:
+                    _nearest = min(tb_btns, key=lambda b: abs(b[1] - _raw_x_grid))
+                    if abs(_nearest[1] - _raw_x_grid) <= 9.0:
+                        _chosen = _nearest
+                if _chosen is not None:
+                    # Replace with exact press #N on that UIA button (live element centre, never off by one icon)
+                    _bn, _bx, _by, _blbl, _bel = _chosen
+                    _new_cmd = Command('el_press', {'el': _bn, 'element': _bel, 'table': self.table.table if self.table else None},
+                                       f'press #{_bn}', cmd.index, source=cmd.as_written)
+                    self.print(f'  SNAPPED taskbar click {cmd.as_written} -> press #{_bn} ("{_blbl[:30]}")')
+                    self.feedback.append(
+                        f'Taskbar icon precision snap: your raw taskbar click ({round(_raw_x_grid)},{round(_raw_y_grid)}) '
+                        f'was redirected to exact taskbar button `press #{_bn}` "{_blbl[:40]}" (centre @{round(_bx)},{round(_by)}). '
+                        'Next time use press #N from Elements or window "AppName" for taskbar apps.'
+                    )
+                    await self._dispatch(_new_cmd, frame, timing, assessment) if False else None
+                    # Replace cmd in-place and let normal el_press execution flow handle it below:
+                    cmd = _new_cmd
+                    click_sig = None
+                else:
+                    # Refuse blind taskbar spot & give exact button list
+                    self._not_run(cmd)
+                    if assessment is not None:
+                        assessment.cancel()
+                    await self.gate.finalize(cmd, Verdict('deny', 'blind taskbar coordinate refused'))
+                    timing.dispatched_t = self.clock.now()
+                    timing.extra['verdict'] = 'deny'
+                    timing.extra['taskbar_blind_refused'] = True
+                    _list_str = '; '.join(f'#{b[0]} "{b[3][:24]}" @{round(b[1])},{round(b[2])}' for b in tb_btns[:12])
+                    _msg = (
+                        f'REFUSED blind taskbar click at ({round(_raw_x_grid)},{round(_raw_y_grid)}): taskbar icons are narrow '
+                        f'and your click missed the target icon (that spot is not any icon centre). '
+                        f'Exact taskbar buttons on THIS screen: {_list_str or "(no taskbar UIA listed; use window AppName)"}. '
+                        'DO NOT click raw coordinates on taskbar — use press #N on the exact app button above, or window "应用名".'
+                    )
+                    self.feedback.append(_msg)
+                    self.confirmed.append(f'{cmd.as_written} (refused: blind taskbar spot)')
+                    self._log('taskbar_blind_refused', line=cmd.as_written)
+                    self._finish_timing(timing)
+                    # Do NOT abort batch so a follow-up press #N or done in same batch can still run:
+                    self._exec_abort_batch = None
+                    return
+
         # Taskbar icon anti-rapid-click: clicking the same taskbar icon repeatedly toggles/minimizes or spawns windows.
         if cmd.verb in ("click", "el_press", "double") and frame is not None:
             _px_t, _py_t = self._approx_click_xy(cmd, frame)
@@ -1823,7 +1973,10 @@ class Brain:
                 _cpx = Mapping.for_frame(frame).to_shot(_gx, _gy)
                 if _cpx is not None and "x" in cmd.args and "y" in cmd.args:
                     cx_m, cy_m = float(cmd.args["x"]), float(cmd.args["y"])
-                    _snap_r = max(12.0, 0.018 * frame.width)
+                    # Only snap when the model explicitly aimed right on the crosshair ring.
+                    # A larger snap radius used to hijack clicks on adjacent colour swatches
+                    # (only ~15 grid units apart) and pull them onto the old cursor spot.
+                    _snap_r = max(4.0, 0.006 * frame.width)
                     if abs(cx_m - _cpx[0]) <= _snap_r and abs(cy_m - _cpx[1]) <= _snap_r:
                         args = dict(cmd.args)
                         args["x"], args["y"] = int(_cpx[0]), int(_cpx[1])
@@ -2175,6 +2328,12 @@ class Brain:
                 if cmd.verb in ("click", "double", "el_press", "el_double"):
                     _px, _py = self._approx_click_xy(cmd, frame)
                     self._recent_click_pts.append((time.monotonic(), _px, _py))
+                    if _px is not None and _py is not None and frame is not None:
+                        if self.space == NORM1000:
+                            self._last_click_grid = (round(_px * 1000.0 / max(1, frame.width), 1),
+                                                     round(_py * 1000.0 / max(1, frame.height), 1))
+                        else:
+                            self._last_click_grid = (round(_px, 1), round(_py, 1))
                 if cmd.verb == "click" and str(cmd.args.get("button") or "left").lower() == "right":
                     self._last_context_menu_t = time.monotonic()
                 # v18 fixed (B9): only arm the same-click guard after the input
@@ -2521,15 +2680,26 @@ class Brain:
             if scale > 1:
                 crop = crop.resize((int(crop.width * scale), int(crop.height * scale)))
             crop = crop.convert("RGB")
+            grid_label = ""
+            cursor_grid = None
+            cpx = self._cursor_px(frame)
+            if cpx is not None:
+                if self.space == NORM1000:
+                    cursor_grid = (round(cpx[0] * 1000.0 / max(1, frame.width)),
+                                   round(cpx[1] * 1000.0 / max(1, frame.height)))
+                else:
+                    cursor_grid = (int(round(cpx[0])), int(round(cpx[1])))
             try:
                 from .zoomgrid import add_grid_overlay
-                crop = add_grid_overlay(crop, box, frame.width, frame.height)
+                crop = add_grid_overlay(crop, box, frame.width, frame.height, cursor_grid=cursor_grid)
+                grid_label = str(getattr(crop, "info", {}).get("grid_label") or "")
             except Exception:
                 pass
             buf = BytesIO()
-            crop.save(buf, "JPEG", quality=80)
+            crop.save(buf, "JPEG", quality=85)
             self.extra_images.append(
-                Frame(jpeg=buf.getvalue(), width=crop.width, height=crop.height, t=frame.t, label=f"inspect {box}")
+                Frame(jpeg=buf.getvalue(), width=crop.width, height=crop.height, t=frame.t,
+                      label=f"inspect {box}", meta={"grid_label": grid_label} if grid_label else {})
             )
         except Exception as exc:
             self.feedback.append(f"inspect failed: {exc}")
@@ -2832,14 +3002,49 @@ class Brain:
                 t.feedback_t = request_t
         if self.extra_images:
             # The number of full screenshots is only known on this turn.
-            zooms = ". ".join(
-                f"Image {i} shows {crop.label}" for i, crop in enumerate(self.extra_images, len(frames) + 1)
-            )
-            self.feedback.append(
-                f"Use image {len(frames)} for screen coordinates. "
-                f"Zooms from the previous turn use pixel bounds (left, top, right, bottom). {zooms}."
-            )
+            # ALWAYS express zoom bounds in the MODEL'S coordinate space (0-1000 grid when
+            # norm1000), with the printed red/blue ruler ticks as the source of truth.
+            parts_z = []
+            for i, crop in enumerate(self.extra_images, len(frames) + 1):
+                gl = str(crop.meta.get('grid_label') or '') if crop.meta else ''
+                if gl:
+                    parts_z.append(f"Image {i} = zoomed crop covering {gl}, read its red X / blue Y ruler numbers")
+                else:
+                    parts_z.append(f"Image {i} = zoomed crop {crop.label}")
+            if self.space == NORM1000:
+                self.feedback.append(
+                    f"COORDINATE RULE: write X Y on the 0-1000 FULL-SCREEN grid for ALL images (the ruler numbers "
+                    f"on the zoomed crop are ALREADY full-screen 0-1000 grid coordinates — read them directly, "
+                    f"never write crop-local pixel positions). " + ". ".join(parts_z) + "."
+                )
+            else:
+                self.feedback.append(
+                    f"Use image {len(frames)} for screen coordinates (px). " + ". ".join(parts_z) + "."
+                )
         cursor_px = self._cursor_px(frame)
+        # Pixel-level colour grounding & crosshair self-check (exact RGB read in a worker thread,
+        # ~15 ms): tells the planner what colour the crosshair is ACTUALLY on and the exact
+        # offset to the requested colour swatch, eliminating dark-red/bright-red/orange misses.
+        colour_check_msg = None
+        raw_t_col = str(getattr(self, "task", "") or "")
+        if cursor_px is not None and re.search(r"(红|橙|橘|黄|绿|蓝|紫|黑|白|颜色|色卡|填充)", raw_t_col):
+            try:
+                import asyncio as _aio_col
+                from .colour_assist import crosshair_colour_feedback as _ccf
+                _t_user_col = raw_t_col.rsplit("【用户指令】", 1)[-1] if "【用户指令】" in raw_t_col else raw_t_col
+                _t_user_col = re.split(r"【(?:自然回应|极速|看屏幕|十字|自我|标准色)", _t_user_col)[0]
+                _els_txt = "\n".join(table.lines(self.space, limit=MAX_PROMPT_ELEMENTS)) if table else ""
+                colour_check_msg = await _aio_col.wait_for(
+                    _aio_col.to_thread(_ccf, frame.jpeg, cursor_px, frame.width, frame.height, _t_user_col, self.space, _els_txt),
+                    timeout=0.45,
+                )
+            except Exception:
+                colour_check_msg = None
+        if colour_check_msg:
+            parts_feedback_add = colour_check_msg
+        else:
+            ch = self._cursor_offset_hint()
+            parts_feedback_add = ch if (ch and not self.cfg.dry_run) else None
         a = self.tasks.get(self.note_task_id) if self.note_task_id is not None else self.tasks.active()
         el_lines = table.lines(self.space, limit=MAX_PROMPT_ELEMENTS) if table else None
         el_chars = 0
@@ -2914,6 +3119,10 @@ class Brain:
                         f'The current foreground window is: {fg_now}. '
                         f'DO NOT run `type` with "{kw}" again! Do NOT press Return again. Just write done "已搜索{kw}" immediately.'
                     ] + list(parts["feedback"] or [])
+        if parts_feedback_add:
+            fb = [x for x in list(parts.get("feedback") or []) if not x.startswith('PIXEL COLOUR CHECK') and not x.startswith('Click anchor:')]
+            fb.append(parts_feedback_add)
+            parts["feedback"] = fb[-5:]
         context = build_context(**parts)
         # Private hints (the user's memory) and per-app notes reach the model but never the run log.
         logged = build_context(
@@ -2999,6 +3208,7 @@ class Brain:
                     or timing.extra.get("benign_click_skip")
                     or timing.extra.get("anti_spam")
                     or timing.extra.get("unrequested_resize")
+                    or timing.extra.get("taskbar_blind_refused")
                     or (cmd.verb == "maximize" and "did NOT ask" in " ".join(self.feedback[-2:]))
                     or (cmd.verb == "fullscreen" and "did NOT ask" in " ".join(self.feedback[-2:]))
                     or cmd.verb in ("say", "note", "task")
@@ -3207,11 +3417,65 @@ class Brain:
         return "say" in self._turn_verbs and self._turn_verbs <= {"say", "note", "task"}
 
     def _repeats(self, cmd: Command) -> bool:
-        """Record an action line; True when it should not run: the last two
-        turns ran these same actions and this turn is starting a third copy."""
+        """Record a mutating action line for cross-turn repeat tracking.
+        Read-only lines (inspect/settle/wait/say/done) never enter `_turn_actions`, so a
+        turn `inspect ...` (0 mutating lines) followed by `click ...` is never falsely
+        matched against an older 3-line batch `click; settle; inspect`!"""
+        if cmd.verb not in MUTATING:
+            return False
         i = len(self._turn_actions)
         self._turn_actions.append(cmd.as_written)
-        return self._repeat_streak >= 1 and self._turn_actions == self._prev_actions[: i + 1]
+        pm = getattr(self, "_prev_mutating", None) or self._prev_actions
+        return self._repeat_streak >= 1 and self._turn_actions == pm[: i + 1]
+
+    def _auto_attach_crosshair_zoom(self) -> None:
+        """Attach a zoom crop centred on the last click landing point (or cursor) so the
+        planner can directly compare the cyan crosshair with neighbouring targets."""
+        try:
+            if getattr(self.cfg, "dry_run", False):
+                return
+            frame = self.ring.newest() if getattr(self, "ring", None) is not None else None
+            if frame is None or self._last_click_grid is None:
+                return
+            lx, ly = self._last_click_grid
+            if self.space == NORM1000:
+                cx_px = lx * frame.width / 1000.0
+                cy_px = ly * frame.height / 1000.0
+            else:
+                cx_px, cy_px = lx, ly
+            half_w, half_h = int(frame.width * 0.09), int(frame.height * 0.09)
+            from types import SimpleNamespace
+            left = max(0, int(cx_px) - half_w)
+            top = max(0, int(cy_px) - half_h)
+            right = min(frame.width, int(cx_px) + half_w)
+            bottom = min(frame.height, int(cy_px) + half_h)
+            self._inspect(SimpleNamespace(args={"x": left, "y": top, "w": right - left, "h": bottom - top}), frame)
+        except Exception:
+            pass
+
+    def _cursor_offset_hint(self) -> str:
+        """Return a short string telling the model in grid units where the cursor /
+        last click currently sits, so it can compute relative offsets instead of
+        re-guessing absolute coordinates."""
+        try:
+            frame = self.ring.newest() if getattr(self, "ring", None) is not None else None
+            if frame is None:
+                return ""
+            cpx = self._cursor_px(frame)
+            unit = "grid units (0-1000)" if self.space == NORM1000 else "screenshot px"
+            bits = []
+            if cpx is not None:
+                if self.space == NORM1000:
+                    cx, cy = round(cpx[0] * 1000.0 / max(1, frame.width)), round(cpx[1] * 1000.0 / max(1, frame.height))
+                else:
+                    cx, cy = int(cpx[0]), int(cpx[1])
+                bits.append(f"cyan crosshair dot = ({cx}, {cy}) {unit}")
+            if self._last_click_grid is not None:
+                lx, ly = self._last_click_grid
+                bits.append(f"last click landed at ({lx:g}, {ly:g}) {unit}")
+            return ("Click anchor: " + "; ".join(bits) + ".") if bits else ""
+        except Exception:
+            return ""
 
     def _after_repeat(self, changes0: int | None, result: RunResult) -> bool:
         """After a turn: update the repeat streak, warn on the first repeat.
@@ -3220,27 +3484,47 @@ class Brain:
         did not change during the turn: the same click on a wizard's Next, or
         the same scroll down a page, that keeps changing the screen is making
         progress, not stuck."""
+        # Only click/double/el_press/el_double lines (mutating) count; read-only lines never
+        # reach _turn_actions. A turn with no mutating lines (e.g. pure inspect) leaves the
+        # streak state untouched (neither increments nor resets it).
         acts = self._turn_actions
         if not acts:
-            return False  # a turn without actions (say, wait) neither repeats nor resets
-        # Counted, not timed: a changed frame pushed during the turn can carry
-        # the same clock reading as the turn's start where the clock is coarse.
+            return False
         moved = changes0 is not None and getattr(self.ring, "changes", changes0) > changes0
-        if acts == self._prev_actions and not moved:
-            self._repeat_streak += 1
+        # Compare against previous turn's MUTATING actions (`_prev_mutating`), not raw batch
+        # strings polluted by settle/inspect ordering differences.
+        prev_mut = getattr(self, "_prev_mutating", [])
+        if acts == prev_mut and not moved:
+            self._repeat_streak = int(getattr(self, "_repeat_streak", 0)) + 1
         else:
             self._repeat_streak = 0
+        self._prev_mutating = list(acts)
         self._prev_actions = list(acts)
-        if len(self._repeat_blocked) == len(acts):
-            result.status = "stuck"
-            result.error = ("skipped a third attempt at the same actions: " + "; ".join(self._repeat_blocked))[:300]
-            return True
-        if self._repeat_streak == 1:
-            self.feedback.append(
-                "You wrote exactly the same actions as last turn: " + "; ".join(acts) + ". They did not finish "
-                "the task. Do something different, or say what is blocking you. The same actions again will be "
-                "skipped."
+        # Self-correction instead of abrupt 'stuck' suicide:
+        # The model is trying to click a small target and missing. Never abort the whole
+        # task for repeated clicks until the user/turn budget is genuinely exhausted —
+        # feed back the exact landing spot, offset hint, and demand zoomed inspection.
+        cursor_hint = self._cursor_offset_hint()
+        # Auto-zoom around last click (or current cursor) to give the model a magnified view
+        # of where the crosshair landed and what target is next to it.
+        self._auto_attach_crosshair_zoom()
+        if len(self._repeat_blocked) == len(acts) or self._repeat_streak >= 1:
+            self._repeat_streak = 0  # reset so next retry can actually execute (not skipped)
+            # Keep feedback short (< 6 items) and put the critical self-correction line LAST
+            # because build_context renders `feedback[-6:]` in order.
+            msg = (
+                f"SELF-CORRECTION REQUIRED: `{'; '.join(acts)}` repeated and did NOT achieve the goal. {cursor_hint} "
+                "Do NOT output that same X Y again. Use RELATIVE OFFSET from the cyan crosshair dot (the exact pixel "
+                "where the mouse actually clicked): look at what colour/item the cyan dot is touching right now in "
+                "Image 2 (the automatic zoom around your click), then adjust by the offset to your target's centre "
+                "(e.g. target red swatch is immediately LEFT of the orange swatch where crosshair sits -> subtract "
+                "about 17 grid units from crosshair X, align Y to swatch row centre) and click THAT new X Y once."
             )
+            self.feedback = [f for f in self.feedback if "SELF-CORRECTION REQUIRED" not in f][-4:] + [msg]
+            self.confirmed = [c for c in self.confirmed if "skipped: the same action already ran" not in c]
+            return False
+        if not moved and len(prev_mut) > 0 and acts == prev_mut:
+            self.feedback.append(f"Same action repeated with no visible change. {cursor_hint}")
         return False
 
     async def _replan_watch(self, request_t: float) -> None:
@@ -3717,6 +4001,65 @@ class Brain:
                 break
             if self._done_summary is not None:
                 summary = self._done_summary
+                # App-switch done verification: user asked to open/switch to a specific app (PPT, Word,
+                # WeChat, QQ, Tencent Meeting...). If foreground is Explorer folder or wrong app, don't
+                # claim done — bring the right window to front directly and let model verify.
+                if sys.platform == "win32" and not self.cfg.dry_run and turn < self.cfg.max_turns and int(getattr(self, '_app_done_rejects', 0)) < 2:
+                    try:
+                        _tr = str(getattr(self, 'task', '') or '')
+                        _tp = _tr.rsplit('【用户指令】', 1)[-1] if '【用户指令】' in _tr else _tr
+                        _tp = re.split(r'【(?:自然回应|极速|鼠标|十字|自我|标准色)', _tp)[0]
+                        # Only check switch/open tasks (not in-app editing tasks!)
+                        if re.search(r'(打开|切到|切出|调到最前|调出来|弹到前面|放到前面|打开我.*任务栏)', _tp) and not re.search(r'(插入|改成|填充|颜色|文字|字体|字号|对齐|保存为|另存)', _tp):
+                            _chk_apps = [
+                                (('ppt', '演示文稿', 'powerpoint'), ('powerpnt', 'wps', 'wpp'), '演示文稿'),
+                                (('word',), ('winword',), 'Word'),
+                                (('excel', '表格'), ('excel',), 'Excel'),
+                                (('微信',), ('weixin', 'wechat'), '微信'),
+                                (('qq',), ('qq',), 'QQ'),
+                                (('腾讯会议',), ('wemeetapp', 'wemeet'), '腾讯会议'),
+                            ]
+                            for _ks, _exes, _wlabel in _chk_apps:
+                                if any(k in _tp.lower() for k in _ks):
+                                    from .focus_track import window_hwnd_info as _whi
+                                    from .focus_track import foreground_hwnd as _fgh
+                                    _t_tit, _t_exe = _whi(_fgh())
+                                    if not any(e in str(_t_exe).lower() for e in _exes):
+                                        from .native_win import focus_window as _fw_chk
+                                        _msg_c = _fw_chk(_wlabel, dry_run=False)
+                                        self._app_done_rejects = int(getattr(self, '_app_done_rejects', 0)) + 1
+                                        if int(getattr(self, '_app_done_rejects', 0)) <= 2 and turn < self.cfg.max_turns - 1:
+                                            self._done_summary = None
+                                            self.feedback.append(
+                                                f'SELF-CHECK: your previous action left foreground="{_t_tit}" ({_t_exe}) — NOT {_wlabel}! '
+                                                f'System has now brought {_wlabel} to the foreground directly ({_msg_c[:120]}). '
+                                                'Look at the next screenshot: if this IS the target window/app user asked for, write done now.'
+                                            )
+                                            self._log('done_wrong_app_refocused', app=_wlabel, was=str(_t_exe))
+                                            continue
+                                    break
+                    except Exception:
+                        pass
+                # Self-check guard: never accept `done` while a dropdown palette/menu popup is
+                # still open right after clicking (means click missed or only hovered). One retry.
+                if sys.platform == "win32" and not self.cfg.dry_run and turn < self.cfg.max_turns and int(getattr(self, "_popup_done_rejects", 0)) < 2:
+                    try:
+                        from .native_win import foreground_window_desc as _fgw_done
+                        _fgw_s = _fgw_done()
+                        if any(k in _fgw_s for k in ("Net UI Tool Window", "弹出", "Popup")) or "Net UI Tool Window" in _fgw_s:
+                            self._popup_done_rejects = int(getattr(self, "_popup_done_rejects", 0)) + 1
+                            self._done_summary = None
+                            self.feedback.append(
+                                "SELF-CHECK FAILED: the menu/colour palette popup is STILL OPEN on screen "
+                                f"(foreground={_fgw_s}) — your colour click did NOT land on a colour swatch, "
+                                "so the colour was NOT applied! Do NOT write done. Look at the cyan crosshair "
+                                "on the screenshot, read where it landed relative to the desired colour swatch, "
+                                "and click the CENTRE of the correct swatch (adjust X/Y from the crosshair)."
+                            )
+                            self._log("done_self_check_popup_open", turn=turn)
+                            continue
+                    except Exception:
+                        pass
                 acted = self._last_mutating_cmd is not None
                 if (self.cfg.verify_done or acted) and await self._settle():
                     # The done turn's own action changed nothing on screen

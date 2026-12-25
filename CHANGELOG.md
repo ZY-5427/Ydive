@@ -1,5 +1,28 @@
 # Changelog
 
+## v20 — Revision 4: Precision Colour Grounding, Self-Correction & Taskbar Safety (2026-12-25)
+
+- **Crosshair-anchored relative offset aiming & pixel colour self-check (`brain/colour_assist.py`)**:
+  - For colour / fill / switch tasks, a fast pure-PIL local pixel pass reads the exact RGB colour directly under the mouse crosshair, picks up nearby Windows hover tooltip labels from `Elements` (e.g. `text "橙色"`), and locates the exact grid centres of the requested colour swatches — reporting exact `(dx, dy)` offsets from the crosshair so the model never confuses dark red / standard bright red / orange.
+  - Reduced crosshair auto-snap radius from ~23 px to ≤6 px so clicks aimed at neighbouring swatches are never pulled back to the old cursor position.
+  - Colour/fill/switch/directional visual tasks now auto-select `low` thinking in `auto` mode (instead of disabling thinking on small colour swatches). Default `max_turns` raised to 16 so self-correction loops have budget to finish.
+
+- **Real self-check & self-correction loop (no more `stuck` suicide)**:
+  - `_repeats` only counts mutating lines (pure `inspect`/`settle` turns never poison the repeat streak). Repeated failed clicks no longer abort the run as `stuck`: the system auto-attaches a zoomed crop centred on the last click landing spot (with grid ruler + cyan crosshair ring) and instructs the model to compute a relative offset or switch strategy (`press #N`, different menu path).
+  - `done` self-check: refuses `done` (up to 2 times) while a colour palette / dropdown popup is still open (meaning the swatch click missed), and for app-open/switch tasks verifies the foreground window is actually the requested app (refocusing it automatically if a wrong window like an Explorer folder came to front).
+  - Zoom crops draw the cyan crosshair ring and report full-screen 0–1000 grid bounds (`meta["grid_label"]`) instead of confusing screenshot pixel bounds.
+
+- **Taskbar raw-click hard guard & exact window switching**:
+  - Raw `click X Y` on the taskbar is intercepted in code (taskbar icons are only ~17 grid units apart, so model coordinate guesses hit adjacent icons — e.g. clicking a C-drive folder icon instead of PowerPoint).
+  - Requests like "打开任务栏的 PPT / 把某应用调到最前" are handled by direct Win32 `focus_window` (`window "PPT"` / `window "演示文稿"` — added Chinese PowerPoint aliases and minimized-window restore), zero mouse icon hunting. Non-switch taskbar clicks snap to exact UIA `press #N` buttons from `Elements` or are refused with the exact list of taskbar button positions.
+  - Added `taskbar_blind_refused` to batch `benign_skip` so a follow-up `press #N` in the same reply is not skipped.
+
+- **Microphone auto-unmute guard**:
+  - Pressing Right Ctrl to talk now checks Windows default capture endpoint mute state via Core Audio COM (`ensure_mic_unmuted`) and automatically un-mutes it if muted (e.g. by `Win+Alt+K` or laptop Fn-mic key), preventing silent zero-filled recordings and "没听清" loops. Fixed `CoInitializeEx` error handling for COM-initialized threads.
+
+- **Installer hardening (`scripts/install_new_pc.ps1`)**:
+  - Verifies the target system Python has `tkinter` before creating shortcuts (preventing silent headless runs if Freefall's embedded Python were chosen), and automatically launches the voice daemon in the background after installation when not already running.
+
 ## v20 — Revision 3: Mouse-First Visual Grounding & Stability (2026-12-24 late night)
 
 - **Core principle: Mouse & Vision first, command line only for simple actions**:

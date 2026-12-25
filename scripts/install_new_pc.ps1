@@ -50,6 +50,13 @@ if (-not (Test-Path $py)) {
 $pyw = Join-Path (Split-Path -Parent $py) "pythonw.exe"
 if (-not (Test-Path $pyw)) { $pyw = $py }
 
+# 验证解释器必须带 tkinter（Freefall 内嵌 Python 没有 tkinter，不能用来跑悬浮窗守护进程）
+& $py -c "import tkinter" 2>$null
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "当前 Python 缺少 tkinter（不可用 Freefall 内嵌 Python 跑悬浮窗）。请安装 python.org 官方 Python 3.13 x64 并勾选 tcl/tk。" -ForegroundColor Red
+    exit 1
+}
+
 # 桌面快捷方式（Ydive 语音助手.lnk）：双击启动；已在后台运行时弹出设置面板
 $desktop = [Environment]::GetFolderPath("Desktop")
 $deskLnk = Join-Path $desktop "Ydive 语音助手.lnk"
@@ -108,3 +115,11 @@ Write-Host "1) DeepSeek Key -> $env:USERPROFILE\.zcode\tools\deepseek-search-mcp
 Write-Host "2) 火山语音 API Key -> $volcKeyFile （单行粘贴）"
 Write-Host "3) 启动：双击桌面「Ydive 语音助手.lnk」或已自动后台运行（开机自启默认开启）。默认长按右 Ctrl 说话。"
 Write-Host "4) 日志：$env:USERPROFILE\.freefall\voice-trigger.log （最后一行应为 voice trigger ready ...）"
+
+# 安装完成后立即后台启动守护进程（若尚未在运行）
+$running = Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -like "*freefall_voice.py*" }
+if (-not $running) {
+    Start-Process -FilePath $pyw -ArgumentList ('"' + (Join-Path $VoiceDir "freefall_voice.py") + '"') -WorkingDirectory $VoiceDir
+    Write-Host "已在后台启动 Ydive 语音助手（默认长按右 Ctrl 说话）。" -ForegroundColor Green
+}
