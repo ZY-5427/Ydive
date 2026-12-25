@@ -376,8 +376,7 @@ def focus_explorer(dry_run: bool = False) -> str:
     _user32.SetForegroundWindow(hwnd)
     time.sleep(0.08)
     if _user32.GetForegroundWindow() != hwnd:
-        _user32.keybd_event(0xA4, 0x38, 0, 0)
-        _user32.keybd_event(0xA4, 0x38, 0x0002, 0)
+        _tap_alt_tagged()
         _user32.SetForegroundWindow(hwnd)
         time.sleep(0.08)
     return f"focused existing Explorer window {title!r} (no new window spawned)"
@@ -610,6 +609,18 @@ def resolve_open_target(target: str) -> tuple[str, str]:
     raise ValueError(f'找不到应用或路径 "{target}"（不在开始菜单、App Paths 或常见路径中）')
 
 
+def _tap_alt_tagged() -> None:
+    """Tap Left Alt via SendInput carrying OUR_TAG so UserInputMonitor ignores it (no self-interrupt)."""
+    try:
+        from ..act.windows import INPUT, _key_input, KEYEVENTF_KEYUP
+        arr = (INPUT * 2)()
+        arr[0] = _key_input(0xA4, 0x38, 0)
+        arr[1] = _key_input(0xA4, 0x38, KEYEVENTF_KEYUP)
+        _user32.SendInput(2, arr, ctypes.sizeof(INPUT))
+    except Exception:
+        pass
+
+
 def _force_foreground(hwnd: int) -> None:
     """Bring a window to the foreground reliably even against Windows foreground lock."""
     if not hwnd:
@@ -627,8 +638,7 @@ def _force_foreground(hwnd: int) -> None:
         fg_tid = _user32.GetWindowThreadProcessId(_user32.GetForegroundWindow(), None)
         if fg_tid and fg_tid != cur_tid:
             _user32.AttachThreadInput(cur_tid, fg_tid, True)
-        _user32.keybd_event(0xA4, 0x38, 0, 0)
-        _user32.keybd_event(0xA4, 0x38, 0x0002, 0)
+        _tap_alt_tagged()
         _user32.SetForegroundWindow(hwnd)
         _user32.BringWindowToTop(hwnd)
         if fg_tid and fg_tid != cur_tid:

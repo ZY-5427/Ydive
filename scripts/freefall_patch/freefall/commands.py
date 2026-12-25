@@ -751,6 +751,10 @@ class LineParser:
             raise ValueError(f"{NORM1000} needs the frame width and height, got {self.width}x{self.height}")
 
     def feed(self, chunk: str) -> list[Parsed]:
+        # Models occasionally emit literal HTML line-break tags (`<br>`, `</br>`, `<br/>`) between command
+        # lines (e.g. `settle 2500</br>`). Treat them as newlines so commands never glue together or
+        # get rejected as invalid `settle` arguments.
+        chunk = re.sub(r"</?br\s*/?>", "\n", chunk, flags=re.I)
         self.buffer += chunk
         out: list[Parsed] = []
         while "\n" in self.buffer:
@@ -763,6 +767,9 @@ class LineParser:
         return self._line(line) if line.strip() else []
 
     def _line(self, line: str) -> list[Parsed]:
+        # Strip trailing HTML tags outside quotes (e.g. `settle 2500</br>` or `press return</div>`)
+        if "<" in line:
+            line = re.sub(r'</?(?:br|div|span|p|li)\s*/?>', ' ', line, flags=re.I)
         stripped = line.strip()
         if stripped.startswith("```"):
             self.in_fence = not self.in_fence

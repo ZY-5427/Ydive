@@ -478,6 +478,34 @@ def _read_office_selection_info() -> str:
         return ""
 
 
+def _norm_simple(s: str) -> str:
+    import re as _re
+    return _re.sub(r"[\s\u200b\u200e\u200f]+", "", (s or "").lower())
+
+
+def _title_similar_simple(a: str, b: str) -> float:
+    na, nb = _norm_simple(a), _norm_simple(b)
+    if not na or not nb:
+        return 0.0
+    if na == nb:
+        return 1.0
+    if na in nb or nb in na:
+        return 0.85
+    ga = {na[i:i + 2] for i in range(max(1, len(na) - 1))}
+    gb = {nb[i:i + 2] for i in range(max(1, len(nb) - 1))}
+    return (2.0 * len(ga & gb) / (len(ga) + len(gb))) if ga and gb else 0.0
+
+
+def is_blank_new_tab_title_local(t: str) -> bool:
+    import re as _re
+    t = (t or "").strip()
+    if not t:
+        return True
+    if _re.fullmatch(r"(新建标签页|新标签页|无标题|new\s*tab|about:blank)", t, _re.I):
+        return True
+    return False
+
+
 class Brain:
 
     # A mutating line, or a line a `point` returns, that is denied, declined
@@ -647,6 +675,12 @@ class Brain:
         self._auto_zoom_streak: int = 0
         self._last_auto_zoom_cursor: tuple[float, float] | None = None
         self._last_click_menu_open: bool = False
+        # Browser new-tab tracking to prevent duplicate link/video opens when target
+        # opens in a background tab without changing current tab's pixels.
+        self._pre_click_tabs: list[dict] | None = None
+        self._pre_click_browser_hwnd: int = 0
+        self._opened_target_items: list[dict] = []  # [{'title':..., 'sig':..., 't': mono}]
+        self._tab_switch_done_for: str = ""  # last new-tab title we auto-switched to
         self._recent_click_pts: list[tuple[float, float, float]] = []  # (mono_t, shot_x, shot_y) of posted clicks
         self._turn_click_boxes: list[tuple[int, int]] = []  # coarse buckets clicked in current turn
         self._opened_targets: set[str] = set()  # targets already opened in THIS task (prevent repeated app/tab spawning)
@@ -1965,6 +1999,267 @@ class Brain:
         self._showed = True
         if cmd.verb == "inspect":
             self._inspected = True
+        # Configure gate close-combo allowance & execute deterministic tab close when user explicitly asked.
+        if sys.platform == "win32" and hasattr(self.gate, "close_combos") and hasattr(self.gate, "tab_only_close_combos"):
+            from .browser_rules import user_allows_tab_close, is_pure_tab_close_task, execute_close_tab_intent
+            _allow_tab_w = bool(user_allows_tab_close(str(getattr(self, "task", "") or "")))
+            if _allow_tab_w and getattr(self, "_tab_w_combo_removed", False) is not True:
+                # remove ONLY tab-closing combos from gate.close_combos (keep alt+f4 and ctrl+q!)
+                _keep = []
+                for c in self.gate.close_combos:
+                    fs = frozenset(c)
+                    if fs in self.gate.tab_only_close_combos:
+                        continue
+                    _keep.append(c)
+                self._orig_close_combos = list(self.gate.close_combos)
+                self.gate.close_combos = _keep
+                self._tab_w_combo_removed = True
+            elif not _allow_tab_w and getattr(self, "_tab_w_combo_removed", False):
+                self.gate.close_combos = list(self._orig_close_combos)
+                self._tab_w_combo_removed = False
+
+            # Deterministic close-tab fast lane: pure close-tab instruction -> close locally once, no blind clicking.
+            if is_pure_tab_close_task(str(getattr(self, "task", "") or "")) and not self.cfg.dry_run:
+                if not getattr(self, "_pure_tab_close_done", False):
+                    self._pure_tab_close_done = True
+                    try:
+                        _tc_msg = await asyncio.to_thread(execute_close_tab_intent, str(getattr(self, "task", "") or ""), False)
+                    except Exception as _etc:
+                        _tc_msg = f"关闭标签页异常: {_etc}"
+                    if assessment is not None:
+                        assessment.cancel()
+                    self._not_run(cmd)
+                    await self.gate.finalize(cmd, Verdict("deny", "handled by local deterministic close-tab"))
+                    timing.dispatched_t = self.clock.now()
+                    timing.extra["verdict"] = "allow"
+                    timing.extra["benign_click_skip"] = True
+                    timing.extra["local_tab_close"] = True
+                    self.confirmed.append(f"本地关标签: {_tc_msg[:100]} (ok)")
+                    self.feedback.append(f"CLOSE TAB DONE LOCALLY (exact, code-verified): {_tc_msg} Do NOT click X on tabs or press more keys — if tabs closed as expected, immediately write done. If it closed wrong tab, tell user.")
+                    self.print(f"  pure tab close handled locally: {_tc_msg[:120]}")
+                    self._finish_timing(timing)
+                    # Refuse remaining batch mutating lines gently (observe/done still allowed)
+                    self._exec_abort_batch = "本地已完成关闭标签页，本批剩余其他鼠标/键盘步骤已跳过，请核对截图后直接写 done。"
+                    return
+            # Also: if model wrote `press ctrl+w` / `press ctrl+f4` while user_allows_tab_close -> route to deterministic close_tab helper (handles switching to playing tab when asked)
+            if _allow_tab_w and cmd.verb == "press" and not self.cfg.dry_run:
+                _ks_l = set(cmd.args.get("keys") or [])
+                if ("w" in _ks_l or "f4" in _ks_l) and ("control" in _ks_l or "ctrl" in _ks_l):
+                    if assessment is not None:
+                        assessment.cancel()
+                    self._not_run(cmd)
+                    try:
+                        _cw_msg = await asyncio.to_thread(execute_close_tab_intent, str(getattr(self, "task", "") or ""), False)
+                    except Exception as _ecw:
+                        _cw_msg = f"关标签失败: {_ecw}"
+                    self._exec_abort_batch = None
+                    self.confirmed.append(f"{cmd.as_written} -> 本地关标签: {_cw_msg[:80]} (ok)")
+                    self.feedback.append(f"TAB CLOSE EXECUTED (code-verified): {_cw_msg} Verify on next screenshot and write done if user goal achieved.")
+                    self._log("local_ctrl_w_close_tab", msg=_cw_msg[:120])
+                    timing.dispatched_t = self.clock.now()
+                    timing.extra["verdict"] = "allow"
+                    timing.extra["local_tab_close"] = True
+                    self._finish_timing(timing)
+                    return
+
+        # DUPLICATE NAVIGATION & REPEATED NEW-TAB HARD GUARD (universal for any browser):
+        # 1) Block 2nd+ `ctrl+t` in same task when target site is ALREADY open in tabs — switch to it instead.
+        # 2) Block re-typing an already-navigated URL in this task — switch to existing tab instead.
+        if sys.platform == "win32" and not self.cfg.dry_run and cmd.verb in ("press", "type", "open") and frame is not None:
+            try:
+                from .focus_track import foreground_hwnd as _fgh_b, window_hwnd_info as _wht_b
+                from .tab_tracker import read_browser_tabs as _rbt_b, find_browser_hwnd as _fbh_b, switch_to_tab_index as _swt_b, BROWSER_EXES as _BEX_b
+                from .browser_rules import normalize_url_key as _nuk, _latest_user_seg as _lus_b
+                _fg_hb = _fgh_b()
+                _, _ex_b = _wht_b(_fg_hb)
+                _in_brw = _ex_b.lower().removesuffix(".exe") in _BEX_b
+                _ks_now = set(cmd.args.get("keys") or []) if cmd.verb == "press" else set()
+                _is_ctrl_t = cmd.verb == "press" and "t" in _ks_now and ("control" in _ks_now or "ctrl" in _ks_now) and len(_ks_now) == 2
+                _user_says_newtab_ok = bool(re.search(r"(新建\s*\d+|多开|再建一个|新开.{0,4}标签)", _lus_b(str(getattr(self, "task", "") or ""))))
+                if _is_ctrl_t and _in_brw:
+                    _ct_cnt = int(getattr(self, "_ctrl_t_used_count", 0))
+                    _tabs_now = await asyncio.to_thread(_rbt_b, _fg_hb)
+                    _task_lower = _lus_b(str(getattr(self, "task", "") or "")).lower()
+                    _already_target = [
+                        (idx, t) for (idx, t) in enumerate(_tabs_now, start=1)
+                        if (("bilibili" in _task_lower or "哔哩" in _task_lower or "b站" in _task_lower) and ("bilibili" in t["title"].lower() or "哔哩" in t["title"]))
+                    ]
+                    # Refuse 2nd+ ctrl+t in this task (unless user explicitly asked for multiple new tabs)
+                    if (_ct_cnt >= 1 and not _user_says_newtab_ok) or (_already_target and _ct_cnt >= 0 and not _user_says_newtab_ok and not getattr(self, "_ever_navigated_this_task", False)):
+                        if assessment is not None:
+                            assessment.cancel()
+                        self._not_run(cmd)
+                        await self.gate.finalize(cmd, Verdict("deny", "duplicate new-tab prevention"))
+                        timing.dispatched_t = self.clock.now()
+                        timing.extra["verdict"] = "deny"
+                        timing.extra["benign_click_skip"] = True
+                        timing.extra["duplicate_ctrl_t_refused"] = True
+                        if _already_target:
+                            _pick_t = _already_target[0][0]
+                            _pick_title = _already_target[0][1]["title"]
+                            await asyncio.to_thread(_swt_b, _fg_hb, _pick_t, len(_tabs_now))
+                            _sw_note = f'Switched to existing matching tab #{_pick_t} ("{_pick_title[:40]}") instead. '
+                        else:
+                            _sw_note = "Browser already has open tabs and you already created a new tab in this task. "
+                        self.feedback.append(
+                            f"CTRL+T NEW TAB BLOCKED (duplicate new-tab loop prevented): {_sw_note}"
+                            f"Current open tabs: " + "; ".join(f"#{i} {t['title'][:28]}" for i, t in enumerate(_tabs_now, 1)[:8])
+                            + ". Do NOT press ctrl+t again! Use the ALREADY OPEN tab or search within current page (ctrl+l in current tab if needed). "
+                            "If your target is ALREADY playing/open in a tab, write done immediately."
+                        )
+                        self.confirmed.append(f"{cmd.as_written} (blocked: duplicate ctrl+t)")
+                        self.print("  BLOCKED duplicate ctrl+t (reused existing tab)")
+                        self._log("duplicate_ctrl_t_blocked", count=_ct_cnt)
+                        self._finish_timing(timing)
+                        # Do NOT abort whole batch if a harmless follow-up like done/press exists? Abort mutating lines to stop cascading ctrl+l:
+                        self._exec_abort_batch = "Duplicate ctrl+t blocked; check current existing tab before doing anything else."
+                        return
+                    self._ctrl_t_used_count = _ct_cnt + 1
+                # URL typing dedup: if model types a URL/host and we ALREADY navigated to this host in this task
+                if cmd.verb == "type":
+                    _txt_t = str(cmd.args.get("text") or "").strip()
+                    _looks_url = bool(re.match(r"^(https?://)?([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}(/.*)?$", _txt_t)) and len(_txt_t) < 150
+                    if _looks_url and _in_brw:
+                        _uk = _nuk(_txt_t)
+                        _nav_keys = getattr(self, "_navigated_url_keys", set())
+                        _site_root = _uk.split("/", 1)[0].replace("www.", "")
+                        # Check if task is 'open site X' and X is already open in a tab or already typed
+                        _already_nav = _uk in _nav_keys or any(k.endswith("/" + _uk) or k == _uk or _uk.startswith(k + "/") for k in _nav_keys)
+                        # Also block typing pure domain homepage (like t.bilibili.com or bilibili.com) when that domain tab is already open in task
+                        _domain_tabs = [ (i, t) for (i, t) in enumerate([], 1) ]
+                        _tabs_b2 = await asyncio.to_thread(_rbt_b, _fg_hb)
+                        _domain_in_tabs = [
+                            (i, t) for (i, t) in enumerate(_tabs_b2, 1)
+                            if _site_root in t["title"].lower() or (("哔哩" in _site_root or "bilibili" in _site_root) and ("哔哩" in t["title"] or "bilibili" in t["title"].lower()))
+                        ]
+                        if _already_nav and len(_nav_keys) >= 1:
+                            if assessment is not None:
+                                assessment.cancel()
+                            self._not_run(cmd)
+                            await self.gate.finalize(cmd, Verdict("deny", "duplicate URL navigation blocked"))
+                            timing.dispatched_t = self.clock.now()
+                            timing.extra["verdict"] = "deny"
+                            timing.extra["benign_click_skip"] = True
+                            self.feedback.append(
+                                f"DUPLICATE NAVIGATION BLOCKED: you already typed/navigated to '{_txt_t}' in this task! "
+                                f"Stop reopening the homepage in new tabs — look at the CURRENT page/tabs (you are already on the site) and perform the remaining goal (e.g. click 动态 -> click first video once). "
+                                "Do NOT press Return to reload or open another tab for this URL."
+                            )
+                            self.confirmed.append(f"{cmd.as_written} (skipped: URL already navigated this task)")
+                            self._log("duplicate_url_type_blocked", url=_uk)
+                            self._finish_timing(timing)
+                            self._exec_abort_batch = "Duplicate URL type skipped — stop reopening the homepage and act on current page."
+                            return
+                        _nav_keys.add(_uk)
+                        self._navigated_url_keys = _nav_keys
+                        self._ever_navigated_this_task = True
+            except Exception:
+                pass
+
+        # Record pre-click browser tab list (read-only, thread) for detecting background-new-tab opens.
+        if sys.platform == "win32" and not self.cfg.dry_run and cmd.verb in ("click", "press", "el_press", "el_double"):
+            try:
+                import asyncio as _aio_tt
+                from .tab_tracker import find_browser_hwnd as _fbh, read_browser_tabs as _rbt
+                from .focus_track import window_hwnd_info as _whi_t
+                _is_linkish = True
+                if cmd.verb in ("press",) and str(cmd.args.get("keys", "")).lower() not in ("return", "enter"):
+                    _is_linkish = False  # only treat Return / element press as link activation
+                if _is_linkish:
+                    def _snap_tabs_bg():
+                        try:
+                            _bh = _fbh()
+                            if not _bh:
+                                return None, []
+                            _fgw = self.executor.held if hasattr(self.executor, 'held') else None
+                            # Only snapshot if foreground window IS that browser (avoid reading background browser when clicking desktop)
+                            from .focus_track import foreground_hwnd as _fgh_t, window_hwnd_info as _whti_t
+                            _fg_h = _fgh_t()
+                            _, _fg_ex = _whti_t(_fg_h)
+                            from .tab_tracker import BROWSER_EXES as _BEX
+                            if _fg_ex.lower().removesuffix('.exe') not in _BEX:
+                                return None, []
+                            return _fg_h, _rbt(_fg_h)
+                        except Exception:
+                            return None, []
+                    _bh_res, _tabs_res = await _aio_tt.wait_for(_aio_tt.to_thread(_snap_tabs_bg), timeout=0.9)
+                    if _bh_res:
+                        self._pre_click_tabs = _tabs_res
+                        self._pre_click_browser_hwnd = _bh_res
+            except Exception:
+                self._pre_click_tabs = None
+
+        # MAGNET SNAP FOR COLOUR SWATCHES: if user task wants a specific colour and this is a
+        # left click landing on/near a colour palette, snap click pixel coords to exact target
+        # swatch centre in local code (~20 ms). Prevents landing in gaps or on adjacent colours.
+        if cmd.verb == "click" and frame is not None and str(cmd.args.get("button") or "left").lower() == "left" and int(cmd.args.get("count") or 1) == 1:
+            try:
+                import asyncio as _aio_sn
+                from .colour_assist import snap_click_to_target_swatch as _sc_snap, _target_predicate as _tp_sn
+                _task_s = str(getattr(self, "task", "") or "")
+                if _task_s and _tp_sn(_task_s) is not None:
+                    _sn_res = await _aio_sn.wait_for(
+                        _aio_sn.to_thread(
+                            _sc_snap, frame.jpeg,
+                            (float(cmd.args.get("x", 0)), float(cmd.args.get("y", 0))),
+                            frame.width, frame.height, _task_s, self.space,
+                        ),
+                        timeout=0.5,
+                    )
+                    if _sn_res is not None:
+                        _nx, _ny, _why = _sn_res
+                        _old_x, _old_y = cmd.args.get("x"), cmd.args.get("y")
+                        _args_s = dict(cmd.args)
+                        _args_s["x"], _args_s["y"] = int(round(_nx)), int(round(_ny))
+                        _raw_s = f"click {_args_s['x']} {_args_s['y']} left"
+                        cmd = Command("click", _args_s, _raw_s, cmd.index, source=_raw_s)
+                        timing.extra["swatch_magnet_snap"] = _why
+                        self.print(f"  SWATCH MAGNET SNAP: ({_old_x},{_old_y}) -> ({_args_s['x']},{_args_s['y']})")
+                        self.feedback.append(f"SWATCH MAGNET SNAP APPLIED: your click was auto-adjusted ({_why}). Next screenshot must show the colour applied and palette closed.")
+                        self._log("swatch_magnet_snap", from_xy=[_old_x, _old_y], to_xy=[_args_s["x"], _args_s["y"]], why=_why)
+            except Exception:
+                pass
+        # ANTI-DUPLICATE-VIDEO / NEW-TAB GUARD: if we already verified a new tab opened from a link
+        # click in this task, do NOT allow model to click the listing tab to go back and open it again.
+        if sys.platform == "win32" and not self.cfg.dry_run and getattr(self, "_opened_target_items", None):
+            _recent_open = [it for it in self._opened_target_items if time.monotonic() - it.get("t", 0) < 90.0]
+            if _recent_open and cmd.verb in ("press", "click", "el_press") and self.table is not None:
+                _dup_reason = None
+                # (a) Pressing a tab element that is NOT our newly opened target tab (i.e. going back to list tab)
+                _el_info = cmd.args.get("element") if isinstance(cmd.args.get("element"), dict) else None
+                if cmd.verb == "el_press" and _el_info and str(_el_info.get("role") or "") == "tab":
+                    _et_title = str(_el_info.get("title") or "")
+                    _is_known_target_tab = any(_title_similar_simple(_et_title, it["title"]) >= 0.45 or _et_title in it.get("all_titles", []) for it in _recent_open)
+                    # Also check if click is on tab strip y<40px (top browser tabs) while already having target open
+                    if not _is_known_target_tab and not is_blank_new_tab_title_local(_et_title):
+                        _dup_reason = f'blocked switching back to list tab [{_et_title[:40]}] — target content is ALREADY open in another tab!'
+                # (b) Pressing the SAME link text again that produced an open tab
+                elif cmd.verb == "el_press" and _el_info and str(_el_info.get("role") or "") in ("link", "listitem", "button"):
+                    _et_title = str(_el_info.get("title") or "")
+                    for it in _recent_open:
+                        if _title_similar_simple(_et_title, it.get("source_label", "")) >= 0.65 and len(_norm_simple(_et_title)) >= 4:
+                            _dup_reason = f'blocked clicking the same link [{_et_title[:40]}] again — it ALREADY opened in a new tab!'
+                            break
+                if _dup_reason:
+                    self._not_run(cmd)
+                    if assessment is not None:
+                        assessment.cancel()
+                    await self.gate.finalize(cmd, Verdict("deny", "duplicate new-tab protection"))
+                    timing.dispatched_t = self.clock.now()
+                    timing.extra["verdict"] = "deny"
+                    timing.extra["benign_click_skip"] = True
+                    timing.extra["duplicate_tab_guard"] = True
+                    self.feedback.append(
+                        f"DUPLICATE TAB / VIDEO BLOCKED: {_dup_reason} Already opened: "
+                        + "; ".join(f'"{it["title"][:45]}"' + ("(AUDIO PLAYING)" if it.get("is_playing") else "") for it in _recent_open)
+                        + ". Look at the current screenshot: if your target video/page is open or playing, write done immediately and do NOT open it again. "
+                        "Only switch tabs if user explicitly asked for another tab."
+                    )
+                    self.confirmed.append(f"{cmd.as_written} (skipped: target already opened in tab)")
+                    self.print(f"  BLOCKED duplicate tab/link open: {_dup_reason[:90]}")
+                    self._log("duplicate_tab_open_blocked", line=cmd.as_written)
+                    self._finish_timing(timing)
+                    return
         cmd = self._snap(cmd)
         # Cursor-tip precision: if model aims near the crosshair ring, snap to exact hotspot.
         try:
@@ -2735,6 +3030,91 @@ class Brain:
                     + "; ".join(inside[:12])
                 )
 
+    async def _check_and_activate_new_tab(self, timing: ActionTiming) -> None:
+        """After settle/wait: check browser tab list vs pre-click snapshot.
+
+        If our link click opened a BACKGROUND new tab (pixels of current page unchanged),
+        auto-activate that new tab and record its title so planner never re-opens it.
+        """
+        if sys.platform != "win32" or self.cfg.dry_run:
+            return
+        before = getattr(self, "_pre_click_tabs", None)
+        bh = int(getattr(self, "_pre_click_browser_hwnd", 0) or 0)
+        self._pre_click_tabs = None  # consume once so repeated settles don't re-trigger
+        if not before or not bh:
+            return
+        try:
+            from .tab_tracker import read_browser_tabs, diff_new_tabs, switch_to_tab_index, task_is_media_or_link_open
+            task_s = str(getattr(self, "task", "") or "")
+            if not task_is_media_or_link_open(task_s):
+                return
+            after = await asyncio.wait_for(asyncio.to_thread(read_browser_tabs, bh), timeout=1.2)
+            if len(after) <= len(before):
+                # No new tab by count; also ignore
+                return
+            new_tabs = diff_new_tabs(before, after)
+            if not new_tabs:
+                return
+            # Filter out pure blank new tabs only if none have meaningful title
+            non_blank = [t for t in new_tabs if not is_blank_new_tab_title_local(t.get("title") or "")]
+            target_tab = non_blank[0] if non_blank else new_tabs[0]
+            # Check if a tab is ALREADY playing audio (target video started)
+            playing_tab = next((t for t in after if t.get("is_playing")), None)
+            switched_to = None
+            if playing_tab is not None:
+                # A tab is actively playing audio! Ensure THAT tab is foreground (it usually is or background)
+                # Do NOT steal focus from active tab unless current selected tab is the old list page and playing tab is new
+                if not playing_tab.get("is_selected"):
+                    ok_sw = await asyncio.to_thread(switch_to_tab_index, bh, playing_tab["index"], len(after))
+                    switched_to = playing_tab
+            else:
+                # If the new tab is not currently selected and none other is selected unexpectedly, switch to it
+                is_sel = bool(target_tab.get("is_selected"))
+                if not is_sel:
+                    ok_sw = await asyncio.to_thread(switch_to_tab_index, bh, target_tab["index"], len(after))
+                    # Refresh tabs after switching to get real loaded title
+                    after_ref = await asyncio.wait_for(asyncio.to_thread(read_browser_tabs, bh), timeout=1.2)
+                    for t in after_ref:
+                        if t["index"] == target_tab["index"]:
+                            target_tab = t
+                            break
+            title_now = str(target_tab.get("title") or "")
+            # Record source label of the pre-click command if link text known
+            src_label = ""
+            prev_cmd = self._last_mutating_cmd
+            if prev_cmd is not None and isinstance(prev_cmd.args.get("element"), dict):
+                src_label = str(prev_cmd.args["element"].get("title") or "")
+            self._opened_target_items.append({
+                "title": title_now,
+                "all_titles": [t.get("title", "") for t in after],
+                "is_playing": bool(target_tab.get("is_playing")) or playing_tab is not None,
+                "t": time.monotonic(),
+                "source_label": src_label,
+            })
+            if len(self._opened_target_items) > 8:
+                self._opened_target_items = self._opened_target_items[-8:]
+            timing.extra["new_tab_activated"] = title_now
+            msg = (
+                f'NEW TAB DETECTED & ACTIVATED (local code verified via browser tab list, NOT pixels): '
+                f'your previous click DID open a new tab ("{title_now[:60]}").'
+            )
+            if switched_to is not None:
+                msg += " System has ALREADY switched the browser to that new tab so you can see it now."
+            else:
+                msg += " It is now open in the browser tab bar."
+            msg += (
+                " DO NOT go back to the list/home tab and DO NOT click that link/card again — doing so opens a DUPLICATE! "
+                "Check the current screenshot: once the page/video is visible and playing/loaded, write done with a short summary."
+            )
+            self.feedback.append(msg)
+            # STOP remaining lines in the SAME batch immediately so `ctrl+tab` / `window` / clicks cannot switch away!
+            self._exec_abort_batch = f"New tab opened and activated ('{title_now[:35]}'); remaining batch lines skipped so we do not switch away from it. Verify screenshot and write done."
+            self._turn_mutated = True
+            self.print(f"  new tab verified via UIA tab list: [{title_now[:40]}] (switched={switched_to is not None})")
+            self._log("background_new_tab_activated", title=title_now[:80])
+        except Exception as exc:
+            self._log("tab_check_error", error=str(exc)[:160])
+
     async def _do_settle(self, timeout_ms: int, timing: ActionTiming) -> None:
         """Cerebellum primitive (like dsh-preset-cua wait_settle): return as soon as
         the screen has reacted and gone quiet (~130 ms), instead of a blind sleep."""
@@ -2776,6 +3156,7 @@ class Brain:
                 self.feedback.append(f"Screen settled ({elapsed_ms} ms).")
                 self.print(f"  settle: settled in {elapsed_ms} ms")
                 self._finish_timing(timing)
+                await self._check_and_activate_new_tab(timing)
                 return
             # Screen never changed at all: don't burn the full timeout on a no-op
             # Foreground window changed (app opened & came to front): give 150ms extra settle then go
@@ -2798,6 +3179,7 @@ class Brain:
                 )
                 self.print(f"  settle: quiet (no change) after {elapsed_ms} ms")
                 self._finish_timing(timing)
+                await self._check_and_activate_new_tab(timing)
                 return
             await asyncio.sleep(0.04)
         elapsed_ms = int((time.monotonic() - start_m) * 1000)
@@ -2806,6 +3188,7 @@ class Brain:
         self.feedback.append(f"settle waited up to {timeout_ms} ms; screen still changing or max timeout reached.")
         self.print(f"  settle: timeout after {elapsed_ms} ms")
         self._finish_timing(timing)
+        await self._check_and_activate_new_tab(timing)
 
     def _text_in_table(self, table, needle: str) -> bool:
         if table is None or not getattr(table, "elements", None):
@@ -3209,6 +3592,8 @@ class Brain:
                     or timing.extra.get("anti_spam")
                     or timing.extra.get("unrequested_resize")
                     or timing.extra.get("taskbar_blind_refused")
+                    or timing.extra.get("duplicate_tab_guard")
+                    or timing.extra.get("duplicate_ctrl_t_refused")
                     or (cmd.verb == "maximize" and "did NOT ask" in " ".join(self.feedback[-2:]))
                     or (cmd.verb == "fullscreen" and "did NOT ask" in " ".join(self.feedback[-2:]))
                     or cmd.verb in ("say", "note", "task")
@@ -3251,29 +3636,35 @@ class Brain:
         skipped: list[str] = []
 
         def handle(parsed: list, now: float, ls: float | None) -> None:
-            nonlocal n_cmds, done_queued, rejected
+            nonlocal n_cmds, done_queued
             pt = getattr(self.provider, "timing", None)
             headers_t = _mono_to_session(self.clock, getattr(pt, "headers_at", None))
             for p in parsed:
                 if done_queued:
                     # `done` ends the turn: lines the model wrote after it never run.
-                    self.print(f"ignored after done: {p.raw}")
-                    self._log("after_done", turn=turn, raw=p.raw)
+                    self.print(f"ignored after done: {getattr(p, 'raw', p)}")
+                    self._log("after_done", turn=turn, raw=str(getattr(p, "raw", p)))
                     continue
-                if rejected and p.verb not in ("done", "inspect", "settle", "say"):
-                    self.print(f"skipped after a rejected line: {p.raw}")
-                    self._log("after_rejected", turn=turn, raw=p.raw)
-                    skipped.append(p.raw)
-                    continue
+                # CRITICAL FIX: handle Rejected FIRST before touching `p.verb`!
+                # Previously `if rejected and p.verb ...` ran BEFORE `isinstance(p, Rejected)`,
+                # causing `AttributeError: 'Rejected' object has no attribute 'verb'` and killing the run.
                 if isinstance(p, Rejected):
-                    self.print(f"rejected: {p.raw!r} ({p.reason})")
-                    self.feedback.append(f"rejected {p.raw!r}: {p.reason}")
+                    self.print(f"rejected (skipped line only): {p.raw!r} ({p.reason})")
+                    self.feedback.append(
+                        f"Skipped malformed line {p.raw!r} ({p.reason}). Other valid commands in your reply STILL RAN normally. "
+                        "Do NOT repeat the malformed line — write clean command syntax only."
+                    )
                     self._log("rejected", raw=p.raw, reason=p.reason)
-                    rejected = True
-                    self._exec_abort_batch = f"Command rejected: {p.raw} ({p.reason}); later batch lines skipped."
+                    # Parse-time format errors NEVER abort the rest of the batch: a malformed `settle 2500</br>`
+                    # does not change screen state, so subsequent valid lines (ctrl+t, type, click) must run!
                     continue
+                # Non-Rejected items below all have `.verb` and `.raw` (Command objects)
+                p_verb = getattr(p, "verb", "")
+                if not p_verb:
+                    continue
+                # If a genuine parse refusal earlier was from 'dangerous/missing target' we still run safe observe/done lines.
                 n_cmds += 1
-                self._turn_commands = n_cmds  # a line went to the dispatcher: this turn is never planned again
+                self._turn_commands = n_cmds
                 t = ActionTiming(
                     turn=turn,
                     index=n_cmds,
@@ -3290,7 +3681,7 @@ class Brain:
                 assessment = asyncio.create_task(self.gate.assess(p, frame, context, **plan))
                 assessments.append(assessment)
                 queue.put_nowait((p, t, assessment, plan))
-                if p.verb == "done":
+                if p_verb == "done":
                     done_queued = True
 
         guard = StreamGuard()

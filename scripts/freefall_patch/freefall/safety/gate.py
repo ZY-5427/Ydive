@@ -1650,6 +1650,9 @@ class SafetyGate:
         pc = self.platform != "macos"
         self.confirm_combos = CONFIRM_COMBOS + WINDOWS_CONFIRM_COMBOS if pc else CONFIRM_COMBOS
         self.close_combos = CLOSE_COMBOS + WINDOWS_CLOSE_COMBOS if pc else CLOSE_COMBOS
+        # Local voice-kit: combos that close ONLY a tab (Ctrl+W / Ctrl+F4 / Cmd+W without Q) — removable per-task
+        # when the user explicitly asked to close a tab (never removes Alt+F4 or Ctrl+Q).
+        self.tab_only_close_combos = {frozenset({"control", "w"}), frozenset({"control", "f4"})}
         self.system_combos = WINDOWS_SYSTEM_COMBOS if self.platform == "windows" else []
         self.send_combos = WINDOWS_SEND_COMBOS if pc else SEND_COMBOS
         self.safe_combos = WINDOWS_SAFE_COMBOS if pc else SAFE_COMBOS

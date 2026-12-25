@@ -1,5 +1,20 @@
 # Changelog
 
+## v20 — Revision 5: Universal Swatch Magnet, Tab Lifecycle Safety & Loop Stability (2026-12-25 noon)
+
+- **Universal colour-swatch magnet & target-colour HSV parsing (`brain/colour_assist.py`)**:
+  - Fixed target-colour parsing so instructions containing both current and target colours (e.g. "红色的正方形改回蓝色") extract the post-verb target colour ("blue"), never the object's existing colour. Supports dark/bright/light modifiers (深红/深蓝/浅蓝/标准红...) and full colour family via HSV hue/saturation/value (robust to warm display colour casts).
+  - Universal palette-grid detector finds >=5 evenly-spaced swatch rows in ANY app (Office, WPS, Paint, design tools) and magnet-snaps a click near/inside the palette to the exact target swatch centre pixel. Feedback `COLOUR SWATCH LOCATOR` and magnet target share the exact same geometry.
+
+- **Browser new-tab lifecycle & Ctrl+W close-tab safety (`brain/tab_tracker.py`, `brain/browser_rules.py`)**:
+  - Detects background new-tab opens by comparing read-only UIA browser tab snapshots (instead of relying on page pixels changing, which never happens for background tabs), auto-activates the newly opened / audio-playing tab, aborts the rest of the same batch so `ctrl+tab` cannot switch away, and blocks repeat clicks on the same link.
+  - Hard limits on repeated `ctrl+t` and repeated URL typing within one task (reuses existing open target tab instead of opening endless duplicate tabs).
+  - User-requested tab close ("关掉这个标签页", "把重复的视频关掉"): Ctrl+W / Ctrl+F4 are whitelisted in `gate.py` ONLY when the user's latest instruction explicitly asks to close a tab (Alt+F4 whole-window close and Ctrl+Q quit remain hard-blocked), and pure tab-close tasks execute deterministically locally (keeping one copy of duplicate videos and never closing the last tab / whole browser). Conflicting old task text in `merge_task` / `followup_task` is demoted to background context so "不用新建标签" overrides earlier "新建一个标签页".
+
+- **Stream crash & self-interruption fixes**:
+  - Fixed `AttributeError: 'Rejected' object has no attribute 'verb'` crash in stream `handle()`: malformed lines are skipped individually without aborting the batch, and `<br>`/`</br>` tags are normalized to newlines in `commands.py`.
+  - Fixed self-triggered `brain.interrupt`: `_force_foreground` / `focus_explorer` Alt-unlock tap, tab-switch keys and Ctrl+W now use `SendInput` with `OUR_TAG` (40-byte `INPUT` via `act.windows`) so the input monitor recognizes them as our own input. `interrupt_win.py` ignores mouse-move jitter (<130 px displacement within 1.2 s).
+
 ## v20 — Revision 4: Precision Colour Grounding, Self-Correction & Taskbar Safety (2026-12-25)
 
 - **Crosshair-anchored relative offset aiming & pixel colour self-check (`brain/colour_assist.py`)**:

@@ -75,12 +75,37 @@ def key_event(wparam: int, info: KBDLLHOOKSTRUCT) -> tuple[str, int, bool] | Non
     return "key_down", int(info.vkCode), int(info.dwExtraInfo) == OUR_TAG
 
 
+_move_anchor = {"x": None, "y": None, "t": 0.0}
+
+
 def mouse_event(wparam: int, info: MSLLHOOKSTRUCT) -> tuple[str, bool] | None:
-    """(kind, tagged) for the mouse messages the tap cares about, else None."""
+    """(kind, tagged) for the mouse messages the tap cares about, else None.
+
+    `WM_MOUSEMOVE` only counts when pointer moved >=120 px within 0.8 s (or 250 px
+    over 2 s) — tiny 1-2px physical mouse jitter / surface noise never interrupts
+    the running planner mid-batch.
+    """
     kind = MOUSE_KINDS.get(wparam)
     if kind is None:
         return None
-    return kind, int(info.dwExtraInfo) == OUR_TAG
+    tagged = int(info.dwExtraInfo) == OUR_TAG
+    if kind == "mouse_move":
+        import time as _tm
+        now = _tm.monotonic()
+        x, y = int(info.pt.x), int(info.pt.y)
+        ax, ay, at = _move_anchor["x"], _move_anchor["y"], _move_anchor["t"]
+        if tagged:
+            return None
+        if ax is None or now - at > 1.2:
+            _move_anchor.update({"x": x, "y": y, "t": now})
+            return None
+        dx, dy = abs(x - ax), abs(y - ay)
+        if (dx * dx + dy * dy) ** 0.5 >= 130.0:
+            _move_anchor.update({"x": x, "y": y, "t": now})
+            return kind, tagged
+        return None  # ignore small movement/jitter
+    _move_anchor.update({"x": int(info.pt.x), "y": int(info.pt.y), "t": __import__("time").monotonic()})
+    return kind, tagged
 
 
 def _api():
